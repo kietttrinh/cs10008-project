@@ -108,7 +108,7 @@ Script kiểm thử là `apps/agent/devkit/dns_suite.py` (công cụ phát tri�
 | **D1** — Thời gian | Quota 3 phút: cảnh báo, ân hạn 60 s, khóa; trẻ "Xin thêm giờ" → phụ huynh duyệt trên điện thoại → mở khóa < 5 s (hiện đồng hồ bấm giờ); lùi đồng hồ → không có tác dụng | 4' |
 | **D2** — Ứng dụng | Đổi tên notepad → game.exe vẫn nhận diện; mở game bị chặn → cửa sổ lý do | 2' |
 | **D3** — Web | Chạy `apps/agent/devkit/dns_suite.py` trực tiếp (tỷ lệ chặn); `nslookup` SafeSearch; Firefox bật DoH vẫn bị lọc | 3' |
-| **D4** — Minh bạch & ngôn ngữ | Màn hình trẻ "Hôm nay em đã dùng gì"; tab "Bố mẹ đã thay đổi gì"; trẻ đổi tray sang English trong khi phụ huynh dùng dashboard tiếng Việt → cùng một lần chặn hiện bằng 2 ngôn ngữ; phụ huynh xóa toàn bộ dữ liệu | 3' |
+| **D4** — Minh bạch & ngôn ngữ | Màn hình trẻ "Hôm nay con đã dùng gì"; tab "Bố mẹ đã thay đổi gì"; trẻ đổi tray sang English trong khi phụ huynh dùng dashboard tiếng Việt → cùng một lần chặn hiện bằng 2 ngôn ngữ; phụ huynh xóa toàn bộ dữ liệu | 3' |
 | **D5** — Mạng & bảo mật | Wireshark: TLS handshake, WebSocket ping, DNS phản hồi chặn TTL 60; mitmproxy bị từ chối; rút dây mạng → offline → cắm lại không trùng | 4' |
 
 Chuẩn bị: VM snapshot "trước demo", script reset dữ liệu, video dự phòng cho từng demo.

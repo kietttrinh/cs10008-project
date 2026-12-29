@@ -82,7 +82,12 @@
     "other": "{count} pending requests"
   },
   "dash.confirm.visible_to_child": "Your child will see this change in the log.",
+  "dash.confirm.title": "Please confirm",
   "dash.confirm.lock": "Lock {name}'s computer {pc} now?",
+  "dash.nav.pending_requests": {
+    "one": "{count} request waiting",
+    "other": "{count} requests waiting"
+  },
   "dash.nav.children": "Children",
   "dash.nav.label": "Dashboard navigation",
   "dash.nav.today": "Today",
@@ -223,7 +228,8 @@
   "dash.schedule.budgets_section": "Category budgets (optional)",
   "dash.schedule.budget_unlimited": "No limit",
   "dash.schedule.grid_section": "Allowed hours grid (7×48)",
-  "dash.schedule.grid_hint": "Click, drag, or tap to open/close 30-minute slots.",
+  "dash.schedule.grid_hint": "Drag or tap to open or close each 30-minute slot. On a phone, choose the day first.",
+  "dash.schedule.pick_day": "Choose a day",
   "dash.schedule.legend_open": "Allowed",
   "dash.schedule.legend_closed": "Blocked",
   "dash.schedule.preset_night": "Night lock 22:00–06:00",
@@ -651,7 +657,7 @@
   "dash.docs.tray_blocked_title": "Blocked notice window",
   "dash.docs.tray_blocked_body": "Appears automatically when an app or website is blocked, clearly showing the subject, category, reason, and who set the rule (NT4). Includes a button to report a suspected wrong block to parents.",
   "dash.docs.tray_grace_title": "60-second grace countdown",
-  "dash.docs.tray_grace_body": "Appears right before screen time runs out or a scheduled lock begins. This draggable, collapsible 60-second countdown gives the child time to save their work, with \"I've saved my work\" and \"Ask for more time\" actions.",
+  "dash.docs.tray_grace_body": "Appears right before screen time runs out or a scheduled lock begins. This draggable, collapsible 60-second countdown gives the child time to save their work, with \"I've saved my work\" (folds the card into a small countdown; the PC still locks when it ends) and \"Ask for more time\" actions.",
   "dash.docs.tray_request_title": "Ask for more time / Wrong block dialog",
   "dash.docs.tray_request_body": "Lets the child send structured requests to parents with preset durations and reasons (or submit a domain/app suspected of being blocked by mistake). Pending, approved, and declined states update live in the dialog and tray notifications.",
   "dash.docs.tray_lock_title": "Full-screen lock screen",
@@ -663,11 +669,12 @@
   "dash.docs.copied_btn": "Copied",
   "dash.docs.toc_privacy": "4. Privacy & Licenses",
   "dash.docs.privacy_heading": "4. Privacy Policy & Open-Source Licenses",
-  "dash.docs.privacy_body": "OGK complies with Decree 13/2023/ND-CP on personal data protection: only the minimal fields documented in PRIVACY.md are collected (never full URLs, window titles, keystrokes, screenshots, or message contents). Processing a child's data requires parent/guardian consent and the consent of children aged 7 or older (Decree 13/2023 Art. 20(2)). Data stays on the family/operator server and is never sent to third parties (except demo verification emails via Gmail).",
+  "dash.docs.privacy_body": "OGK is designed to follow the Personal Data Protection Law 91/2025/QH15 and Decree 356/2025/NĐ-CP: only the minimal fields documented in PRIVACY.md are collected (never full URLs, window titles, keystrokes, screenshots, or message contents). A child's computer usage data is sensitive personal data. Processing it requires the consent of a parent or guardian; OGK also asks for the consent of children aged 7 or older, which is OGK's own rule. Data stays on the family/operator server and is never sent to third parties (except demo verification emails via Gmail).",
   "dash.docs.license_body": "OGK is released under the MIT License (see LICENSE). Third-party open-source components (Qt/PySide6 under LGPLv3, Mozilla Public Suffix List under MPL-2.0, cryptography/tzdata/structlog under Apache-2.0, etc.) and Qt/PySide6 source links are listed in licenses/THIRD_PARTY_LICENSES.txt. OGK does not use or distribute PySide6_WebEngine / Chromium.",
   "auth.register.consent_label": "I have read and agree to the",
   "auth.register.error.consent_required": "Please agree to the Terms of Use and the Privacy Terms before registering.",
-  "dash.profiles.child_consent_7plus": "If the child is aged 7 or older, I confirm that they have been informed about OGK and agree (Decree 13/2023 Art. 20(2)).",
+  "dash.profiles.child_consent_7plus": "If the child is aged 7 or older, I confirm that they have been told about OGK and agree. The child's computer usage data is sensitive personal data.",
+  "dash.profiles.sensitive_note": "The child's computer usage data is sensitive personal data under Decree 356/2025/NĐ-CP.",
   "dash.profiles.err_child_consent_7plus": "Please tick the box about the child's consent before continuing.",
   "dash.device.flag.clock_tamper": "Warning: clock tampering detected",
   "dash.device.flag.tray_unavailable": "Warning: system tray unavailable",
@@ -783,5 +790,5 @@
   "legal.privacy.s7_title": "Third parties",
   "legal.privacy.s7_body": "Your child's data is not sent to third parties. The only exception: in the demo, the registration and password-reset mails to your address go through Gmail, and they contain no data about your child.",
   "legal.privacy.s8_title": "Your rights and your child's",
-  "legal.privacy.s8_body": "You can view the data, delete the history, delete your child's profile or remove a PC on the dashboard. A child's data is processed with the consent of a parent or guardian, and of the child from the age of 7 (Decree 13/2023/ND-CP)."
+  "legal.privacy.s8_body": "You can view the data, delete the history, delete your child's profile or remove a PC on the dashboard. A child's data is processed with the consent of a parent or guardian, under the Personal Data Protection Law 91/2025/QH15 and Decree 356/2025/NĐ-CP. OGK also asks for the child's own consent from the age of 7 (OGK's own rule). The child's computer usage data is sensitive personal data."
 }

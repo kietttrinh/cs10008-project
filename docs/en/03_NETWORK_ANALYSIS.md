@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 489682fd055f90555543bc51163a59f29c50ff2f5505843cbaa5f61c04e88aca — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 6214b9e23a836780d4f7bc598005aed344c8dfae0f9cf3c87305b32ac4b5ffe9 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -859,17 +859,18 @@ A dashboard page is HTML rendered on the server and loaded with a `GET` on one H
 |---|---|---|
 | Today (90 days to choose from) | ≈ 37 KB | ≈ 4 KB |
 | Week | ≈ 10 KB | ≈ 2.1 KB |
-| Quota & Schedule (7×48 grid) | ≈ 130 KB | ≈ 5.2 KB |
+| Quota & Schedule (7×48 grid) | ≈ 159 KB | ≈ 7.8 KB |
 | Rules | ≈ 15 KB | ≈ 2.7 KB |
 | Requests panel (empty / 1 request) | ≈ 0.9 / 1.7 KB | ≈ 0.5 / 0.8 KB |
 
-- **Compression decides the latency of the Schedule page:** raw it is ≈ 90 TCP segments, about 4 RTT of slow start; gzipped it is 4 segments, inside IW10, 1 RTT `[3-119]`…`[3-122]`. The app does not compress, so Caddy needs `encode` (the repo has no Caddyfile yet).
+- **Compression decides the latency of the Schedule page:** raw it is ≈ 110 TCP segments, about 4 RTT of slow start; gzipped it is 6 segments, inside IW10, 1 RTT `[3-119]`…`[3-122]`. The app does not compress, so Caddy needs `encode` (the repo has no Caddyfile yet).
 - **Saving a schedule** sends 211 B of JSON and gets 28 B back, without a page reload: ≈ 600 B on Ethernet including ACKs (computed per layer from measured HPACK headers).
 - **One poll answered 304** is ≈ 290 B on Ethernet both ways: the HPACK headers are only 18 B and 30 B, since most fields are already in the dynamic table. An open page costs at most 1,200 polls/hour ≈ 350 KB/hour; a hidden tab sends nothing.
 - **A request shows** at worst ≈ 3 s + 3 RTT after the server stored it (poll + panel), ≈ 3.3 s at 100 ms RTT (estimate), inside NT3's 5 s. The script sends `If-None-Match` only when the list on screen is the one its `ETag` describes; otherwise the 304s after a failed panel load would hide the request `[2-48]`. In that case the next poll loads it again, one round later (≈ 6 s, measured in Firefox).
 - **Timeouts:** 5 s for reads, 10 s for writes. Without one, a connection that dies when a phone moves from Wi-Fi to 4G stops the polling for good `[3-86]`. Saving and deciding are idempotent and can be repeated; "+15 minutes" is not, so when that POST times out the page says "not known" instead of "try again".
 - **Commands:** after the 202 the page reads the status every 2 s, at most 5 times (≈ 195 B each). "The PC has received the command" shows after ≈ 2 s + 2 RTT with the WebSocket up, although the PC acts after ≈ 0.1–0.5 s.
-- **Session bucket (60/min):** one visible window uses 20, two use 40; three leave no room for actions. One command costs 2–6.
+- **The child picker's badges (T-127)** come from `GET /children/{cid}/picker` every 30 s while the page is visible, and once after each change of the open child's list (a decision or a new request): 1.3 KB raw, ≈ 0.43 KB gzip (measured, 2 children). That is 2 of the bucket's 60 tokens a minute. A request of another child normally shows after at most 30 s + 1.5 RTT; one timed-out round makes it ≈ 65 s, and an open menu waits for the next round. Polling every 3 s as for the open child would cost 20 tokens for something the parent is not looking at.
+- **Session bucket (60/min):** one visible Today window uses 22 (20 polls + 2 for the picker), two use 44; three need 66 and get 429s. The child's other pages use 2. One command costs 2–6, one decision 3 (POST + panel + picker).
 
 ### 10.12 The server's notices for the child (T-108)
 

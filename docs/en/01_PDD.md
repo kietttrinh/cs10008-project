@@ -1,4 +1,4 @@
-<!-- source: docs/01_PDD.md sha256: a97667c73ebb66155deee3075af1767fa5ee978a7e504fbff6314c68475691ab — update this file whenever the source changes -->
+<!-- source: docs/01_PDD.md sha256: ad00654ffd9226b1d641745e6d67402b22e9bb7762749c57aae1e5278619fa3b — update this file whenever the source changes -->
 # 01 — Product Design Document (PDD)
 
 **Product:** OGK (Oversight-Guided Kids) — an application that helps manage children's computer use
@@ -13,7 +13,7 @@
 
 Parents need a tool that helps their children use the computer within limits (time, age-appropriate content), but popular "parental control" software often:
 
-- **Monitors covertly** (hidden processes, screenshots, keyloggers) → violates the child's privacy and Decree 13/2023/ND-CP on personal data protection (children's data is sensitive data and requires parental consent).
+- **Monitors covertly** (hidden processes, screenshots, keyloggers) → violates the child's privacy and the Personal Data Protection Law 91/2025/QH15 (data may be collected only after consent, Article 11; the legal representative acts for the child, Article 24; data tracking online behaviour is sensitive, Decree 356/2025/NĐ-CP Article 4).
 - **Sends data to a third-party cloud** → loss of control over the data.
 - **Blocks "silently"** (fakes a network error) → the child doesn't understand, looks for workarounds, and loses trust.
 
@@ -111,7 +111,7 @@ Priority notation: **[M]** Must · **[S]** Should · **[C]** Could. Each require
 | F4.2 | M | Policy changes take effect ≤ 60 s; urgent commands ≤ 5 s | Measured with the `tools/latency_probe.py` script |
 | F4.3 | M | Policies have an increasing `version` and an integrity signature; the agent rejects tampered or older policies | Change 1 byte → agent rejects it, keeps the old policy, reports the error in the heartbeat |
 | F4.4 | M | Audit log of every change: who, when, from which IP, old/new value; the child can view it | Append-only audit with a hash chain |
-| F4.5 | M | Pairing with an 8-character code valid for 10 minutes (records parental consent — Decree 13/2023); the same kind of code also adds another child profile to a paired PC (T-084) | Single-use code; expired → 410 Gone |
+| F4.5 | M | Pairing with an 8-character code valid for 10 minutes (records parental consent — Law 91/2025/QH15, Decree 356/2025/NĐ-CP); the same kind of code also adds another child profile to a paired PC (T-084) | Single-use code; expired → 410 Gone |
 | F4.6 | M | 60 s heartbeat; urgent commands over WebSocket; offline mode + idempotent batch sync | Unplug the network for 10 minutes → plug back in → no duplicate, no lost events |
 | F4.7 | M | Policy expires after N days without connectivity: the team chose **Degraded-safe** (see §7) | Simulate 8 days offline → switches mode as designed |
 

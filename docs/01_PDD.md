@@ -12,7 +12,7 @@
 
 Phụ huynh cần một công cụ giúp con dùng máy tính có giới hạn (thời gian, nội dung phù hợp lứa tuổi), nhưng các phần mềm "parental control" phổ biến thường:
 
-- **Theo dõi lén** (ẩn tiến trình, chụp màn hình, keylogger) → vi phạm quyền riêng tư của trẻ, trái Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân (dữ liệu của trẻ em là dữ liệu nhạy cảm, cần sự đồng ý của cha mẹ).
+- **Theo dõi lén** (ẩn tiến trình, chụp màn hình, keylogger) → vi phạm quyền riêng tư của trẻ, trái Luật Bảo vệ dữ liệu cá nhân 91/2025/QH15 (thu thập dữ liệu phải được đồng ý trước, Điều 11; người đại diện theo pháp luật thay mặt trẻ, Điều 24; dữ liệu theo dõi hành vi trên mạng là dữ liệu nhạy cảm, Điều 4 Nghị định 356/2025/NĐ-CP).
 - **Gửi dữ liệu lên cloud bên thứ ba** → mất kiểm soát dữ liệu.
 - **Chặn "im lặng"** (giả lỗi mạng) → trẻ không hiểu, tìm cách lách, mất lòng tin.
 
@@ -59,7 +59,7 @@ Phụ huynh cần một công cụ giúp con dùng máy tính có giới hạn (
 | NT2 | Tối thiểu dữ liệu | Lược đồ sự kiện cố định 7 trường; `subject` là tên ứng dụng hoặc **eTLD+1** (vd `youtube.com`, không phải `m.youtube.com/watch?v=...`) | Unit test chặn mọi trường thừa (Pydantic `extra="forbid"`) |
 | NT3 | Trẻ có tiếng nói | Nút "Xin thêm giờ" và "Con nghĩ trang này bị chặn nhầm"; mọi yêu cầu có trạng thái và phản hồi | Yêu cầu → dashboard ≤ 5 s; phản hồi → tray ≤ 5 s |
 | NT4 | Mọi hành động giải thích được | Cửa sổ chặn: *"Ứng dụng Game.exe bị tạm dừng vì nhóm **Trò chơi** đã dùng hết 45 phút hôm nay. Luật do **Mẹ** đặt ngày 12/10."* | 100% sự kiện `blocked_*` có thông báo |
-| NT5 | Minh bạch hai chiều | Màn hình "Hôm nay em đã dùng gì" + tab "Bố mẹ đã thay đổi gì" (đọc audit log) | Vai trò `child-view` xem được audit của chính mình |
+| NT5 | Minh bạch hai chiều | Màn hình "Hôm nay con đã dùng gì" + tab "Bố mẹ đã thay đổi gì" (đọc audit log) | Vai trò `child-view` xem được audit của chính mình |
 | NT6 | An toàn tuyệt đối ưu tiên | Danh sách miễn chặn vĩnh viễn **hard-coded + ký**: cổng trường, 111, dịch vụ khẩn cấp. Khi máy bị khóa, tray hiện màn hình khóa toàn màn hình với lý do, người đặt luật, nút "Xin thêm giờ" và các số khẩn cấp. Quản trị viên có thể chọn màn hình khóa của Windows để thay thế (`lock_mode = "windows"`), khi đó các thông tin này không hiển thị. Ở mọi chế độ, Ctrl+Alt+Del và các tính năng khẩn cấp luôn dùng được. | Test: policy cố chặn `111.gov.vn`-style mục miễn trừ → bị bỏ qua |
 
 ## 5. Phạm vi chức năng
@@ -73,7 +73,7 @@ Ký hiệu mức: **[M]** Bắt buộc · **[S]** Nên có · **[C]** Có thì t
 | F1.1 | M | Là phụ huynh, tôi đặt hạn mức theo ngày riêng cho ngày thường và cuối tuần | Given quota 3 phút; When trẻ dùng liên tục; Then máy khóa ở phút 3 ± 5 s (sau ân hạn 60 s) |
 | F1.2 | M | Là phụ huynh, tôi đặt lịch tuần cho phép/khóa độ phân giải 30 phút (ma trận 7×48) | Given ô hiện tại = khóa; Then máy khóa trong ≤ 5 s kể từ đầu ô |
 | F1.3 | M | Hệ thống chỉ đếm thời gian dùng thực | Không tính khi màn hình khóa, phiên ngắt, hoặc không thao tác > 5 phút; sai số ≤ ±30 s/giờ so với đồng hồ bấm tay |
-| F1.4 | M | Là trẻ, em được cảnh báo trước 10, 5, 1 phút và có 60 s ân hạn để lưu bài | Quan sát toast ở 3 mốc; thẻ đếm ngược 60 s luôn nổi trên cùng (thu gọn/kéo thả được để không che hộp thoại lưu bài) có nút "Em lưu bài xong rồi" |
+| F1.4 | M | Là trẻ, em được cảnh báo trước 10, 5, 1 phút và có 60 s ân hạn để lưu bài | Quan sát toast ở 3 mốc; thẻ đếm ngược 60 s luôn nổi trên cùng (thu gọn/kéo thả được để không che hộp thoại lưu bài) có nút "Con lưu bài xong rồi" |
 | F1.5 | M | Hệ thống chống chỉnh đồng hồ | Lùi đồng hồ 3 giờ: quota không tăng; ghi sự kiện (ghi qua `type=locked`/audit `clock_tamper` ở heartbeat status) |
 | F1.6 | S | Ngân sách theo nhóm ứng dụng (học tập không giới hạn, trò chơi 45 phút) | Hai bộ đếm độc lập; dùng game không trừ quota học tập |
 | F1.7 | C | Thưởng giờ khi hoàn thành nhiệm vụ | Phụ huynh tạo nhiệm vụ → đánh dấu hoàn thành → +N phút |
@@ -96,7 +96,7 @@ Ký hiệu mức: **[M]** Bắt buộc · **[S]** Nên có · **[C]** Có thì t
 |----|-----|---------|-----------|
 | F3.1 | M | Lược đồ sự kiện **chỉ gồm** `ts, device_id, child_id, type, subject, duration_sec, policy_id`; `type ∈ {app_start, app_stop, domain_query, blocked_app, blocked_domain, quota_warning, locked, unlock_request, override_granted}` | Schema validation `extra=forbid`; test gửi trường lạ → 422 |
 | F3.2 | M | Dashboard phụ huynh: biểu đồ ngày/tuần, top 10 app, top 10 miền, số lần chặn, danh sách yêu cầu | Render < 1 s với 90 ngày dữ liệu (đã tổng hợp sẵn) |
-| F3.3 | M | Màn hình trẻ "Hôm nay em đã dùng gì" — cùng dữ liệu, ngôn ngữ đơn giản, hình minh họa | Review UX với checklist ngôn ngữ trẻ em |
+| F3.3 | M | Màn hình trẻ "Hôm nay con đã dùng gì" — cùng dữ liệu, ngôn ngữ đơn giản, hình minh họa | Review UX với checklist ngôn ngữ trẻ em |
 | F3.4 | M | Lưu 90 ngày, job tự xóa; nút "Xóa toàn bộ dữ liệu của con tôi" xóa server + bộ đệm agent | Sau xóa: truy vấn DB = 0 dòng; agent nhận lệnh `purge` và xóa outbox |
 | F3.5 | M | `PRIVACY.md` dạng bảng | Mỗi trường có mục đích; trường không giải thích được → loại |
 
@@ -110,7 +110,7 @@ Ký hiệu mức: **[M]** Bắt buộc · **[S]** Nên có · **[C]** Có thì t
 | F4.2 | M | Thay đổi chính sách hiệu lực ≤ 60 s; lệnh khẩn ≤ 5 s | Đo bằng script `tools/latency_probe.py` |
 | F4.3 | M | Chính sách có `version` tăng dần và chữ ký toàn vẹn; agent từ chối policy bị sửa hoặc cũ hơn | Sửa 1 byte → agent từ chối, giữ policy cũ, báo lỗi ở heartbeat |
 | F4.4 | M | Audit log mọi thay đổi: ai, lúc nào, IP nào, giá trị cũ/mới; trẻ xem được | Audit append-only, có chuỗi băm (hash chain) |
-| F4.5 | M | Ghép đôi bằng mã 8 ký tự, hạn 10 phút (ghi nhận đồng ý của cha mẹ — NĐ 13/2023); cùng loại mã này cũng dùng để thêm một hồ sơ trẻ khác vào máy đã ghép đôi (T-084) | Mã dùng 1 lần; hết hạn → 410 Gone |
+| F4.5 | M | Ghép đôi bằng mã 8 ký tự, hạn 10 phút (ghi nhận đồng ý của cha mẹ — Luật 91/2025/QH15, NĐ 356/2025/NĐ-CP); cùng loại mã này cũng dùng để thêm một hồ sơ trẻ khác vào máy đã ghép đôi (T-084) | Mã dùng 1 lần; hết hạn → 410 Gone |
 | F4.6 | M | Heartbeat 60 s; lệnh khẩn qua WebSocket; chế độ ngoại tuyến + đồng bộ lô idempotent | Rút dây mạng 10 phút → cắm lại → không trùng, không mất sự kiện |
 | F4.7 | M | Chính sách hết hạn sau N ngày mất kết nối: nhóm chọn **Degraded-safe** (xem §7) | Giả lập 8 ngày offline → chuyển chế độ đúng thiết kế |
 

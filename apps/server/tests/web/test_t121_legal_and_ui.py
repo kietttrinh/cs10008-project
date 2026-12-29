@@ -1,4 +1,4 @@
-"""T-121 legal compliance (MIT + OSS notices + Decree 13/2023) and SV-UI fixes tests.
+"""T-121 legal compliance (MIT + OSS notices + child consent) and SV-UI fixes tests.
 
 Owner: SV-UI · Task: T-121
 """

@@ -1,4 +1,4 @@
-<!-- source: docs/06_TEST_PLAN.md sha256: 2a18d0fcf68b178b1803d418169bb64e6d0953c7cffc8c16ee4ad96c02f9728c — update this file whenever the source changes -->
+<!-- source: docs/06_TEST_PLAN.md sha256: 51bacba66a4cb40669056cb989d2f6b9d013a44909c4863d4a44b5d02767c227 — update this file whenever the source changes -->
 # 06 — Test plan and demo script
 
 ## 1. Test pyramid

@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: c374754fa9df238801e48fa7ea9c9cc6f9ab3f922c9ad1f1878f1247bbe973fc — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: 878e68fdba0e54d0c27d34243b15cdfb1000fb2bc60035b497da4503023e15a2 — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -9,7 +9,7 @@
 
 | Asset | C | I | A | Why |
 |--------|---|---|---|--------|
-| The child's usage data (events, reports) | ★★★ | ★★ | ★ | Sensitive personal data of a child (Decree 13/2023) |
+| The child's usage data (events, reports) | ★★★ | ★★ | ★ | Sensitive personal data of a child (Decree 356/2025/NĐ-CP Article 4) |
 | Policies (rules) | ★ | ★★★ | ★★ | Tampered = the child bypasses the rules or is locked out unfairly |
 | Urgent commands | ★ | ★★★ | ★★★ | Forged unlock command / command not delivered |
 | Parent account | ★★★ | ★★★ | ★★ | Account takeover = control over everything |

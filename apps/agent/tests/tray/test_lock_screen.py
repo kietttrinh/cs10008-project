@@ -176,7 +176,7 @@ def _parent_lock(set_by: str) -> ipc.ShowLockScreen:
     [
         ("vi", "Bố", "Người khóa máy: Bố."),
         ("en", "Dad", "Locked by: Dad."),
-        ("vi", "", "Người khóa máy: Bố mẹ của bạn."),
+        ("vi", "", "Người khóa máy: Bố mẹ."),
         ("en", "  ", "Locked by: Your parent."),
     ],
 )

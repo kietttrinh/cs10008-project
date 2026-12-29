@@ -8,7 +8,7 @@
 
 | Tài sản | C | I | A | Vì sao |
 |--------|---|---|---|--------|
-| Dữ liệu sử dụng của trẻ (sự kiện, báo cáo) | ★★★ | ★★ | ★ | Dữ liệu cá nhân nhạy cảm của trẻ em (NĐ 13/2023) |
+| Dữ liệu sử dụng của trẻ (sự kiện, báo cáo) | ★★★ | ★★ | ★ | Dữ liệu cá nhân nhạy cảm của trẻ em (Điều 4 NĐ 356/2025/NĐ-CP) |
 | Chính sách (luật) | ★ | ★★★ | ★★ | Bị sửa = trẻ vượt luật hoặc bị khóa oan |
 | Lệnh khẩn | ★ | ★★★ | ★★★ | Giả lệnh mở khóa / không tới được |
 | Tài khoản phụ huynh | ★★★ | ★★★ | ★★ | Chiếm tài khoản = kiểm soát mọi thứ |

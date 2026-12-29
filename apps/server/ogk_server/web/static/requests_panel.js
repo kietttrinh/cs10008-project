@@ -1,7 +1,7 @@
 /* OGK Dashboard child requests on the real Today page (NT3): decide, and show new ones without a reload.
  * Polls the light JSON list every 3 s while the page is visible (spec T-048 D7, T-104 §3.8). All text and
  * formatting come from the server: a changed list only triggers a fetch of the rendered panel.
- * Owner: SV-UI · Task: T-104
+ * Owner: SV-UI · Task: T-104, T-127
  */
 (() => {
   const POLL_MS = 3000;
@@ -41,6 +41,7 @@
     if (!incoming || !panel()) return;
     const hadFocus = panel().contains(document.activeElement);
     panel().replaceWith(incoming);
+    document.dispatchEvent(new CustomEvent("ogk:requests-changed")); // child_picker.js updates its badges
     if (hadFocus) incoming.querySelector("h2").focus();
   }
 

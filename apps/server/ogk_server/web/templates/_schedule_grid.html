@@ -1,4 +1,4 @@
-{# _schedule_grid.html — Owner: SV-UI · Task: T-025. Quota form + 7x48 schedule grid partial. #}
+{# _schedule_grid.html — Owner: SV-UI · Task: T-025, T-127. Quota form + 7x48 schedule grid partial. #}
 <div
   id="schedule-panel"
   data-api-mode="{{ '1' if api_mode else '0' }}"
@@ -79,31 +79,39 @@
         <span><span class="legend-swatch swatch-closed"></span>{{ t('dash.schedule.legend_closed') }}</span>
       </div>
 
+      <div class="day-picks" role="group" aria-label="{{ t('dash.schedule.pick_day') }}">
+        {% for day_idx in range(7) %}
+        <button class="btn btn-secondary" type="button" data-day-pick="{{ day_idx }}" aria-pressed="{{ 'true' if day_idx == 0 else 'false' }}">{{ t('dash.day.' ~ day_idx) }}</button>
+        {% endfor %}
+      </div>
+      {# Explicit roles: the phone layout changes `display`, which would drop the table semantics. #}
       <div class="grid-scroll">
         <table class="sched-table" role="grid" aria-label="{{ t('dash.schedule.grid_section') }}">
-          <thead>
-            <tr>
-              <th class="day-col"></th>
+          <thead role="rowgroup">
+            <tr role="row">
+              <td class="day-col"></td>
               {% for hour in range(24) %}
-              <th colspan="2">{{ '%02d' % hour }}</th>
+              <th colspan="2" role="columnheader">{{ '%02d' % hour }}</th>
               {% endfor %}
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
             {% for day_idx in range(7) %}
-            <tr>
-              <th class="day-col" scope="row">{{ t('dash.day.' ~ day_idx) }}</th>
+            <tr role="row" data-day-row="{{ day_idx }}"{% if day_idx == 0 %} class="is-shown"{% endif %}>
+              <th class="day-col" scope="row" role="rowheader">{{ t('dash.day.' ~ day_idx) }}</th>
               {% for slot_idx in range(48) %}
               {% set is_open = grid[day_idx][slot_idx] %}
-              <td>
+              {% set time = '%02d:%02d' % (slot_idx // 2, (slot_idx % 2) * 30) %}
+              <td role="gridcell">
                 <button
                   class="sched-cell"
                   type="button"
                   tabindex="{{ '0' if day_idx == 0 and slot_idx == 0 else '-1' }}"
+                  data-time="{{ time }}"
                   data-day="{{ day_idx }}"
                   data-slot="{{ slot_idx }}"
                   aria-pressed="{{ 'true' if is_open else 'false' }}"
-                  aria-label="{{ t('dash.day.' ~ day_idx) }} {{ '%02d:%02d' % (slot_idx // 2, (slot_idx % 2) * 30) }}"
+                  aria-label="{{ t('dash.day.' ~ day_idx) }} {{ time }}"
                 ></button>
               </td>
               {% endfor %}

@@ -1,6 +1,6 @@
 """Pairing use cases (F4.5, 02 §7.1): issue a one-time code, trade it for a device.
 
-The code is the parent's consent (Decree 13/2023): 40 random bits from ``secrets`` as 8 Crockford
+The code is the parent's consent (Law 91/2025/QH15): 40 random bits from ``secrets`` as 8 Crockford
 Base32 characters (no 0/O, 1/I/L confusion), shown as ``XXXX-XXXX``, valid 10 minutes, single
 use. Only ``SHA256(canonical code)`` is stored; the plain code is returned once and never logged.
 

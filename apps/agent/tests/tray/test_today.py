@@ -29,7 +29,7 @@ def test_f3_3_today_presenter_aggregates_fixed_order_and_hides_empty_adult() -> 
     snap = presenter.update_report(_sample_report())
 
     assert snap.has_items
-    assert snap.title == "Hôm nay em đã dùng gì"
+    assert snap.title == "Hôm nay con đã dùng gì"
     assert snap.summary_text == "Đã dùng 52 / 90 phút hôm nay"
     assert snap.remaining_text == "Còn 38 phút hôm nay"
     assert snap.used_pct == 58

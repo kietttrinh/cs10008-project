@@ -330,8 +330,8 @@ class GraceWindow(QWidget):
             self.timer.stop()
 
     def _on_done(self) -> None:
+        """Only reports the click: TrayApp folds the card, the countdown goes on (T-127 Q1)."""
         self.done_clicked.emit()
-        self.dismiss()
 
     def apply_theme(self, dark: bool) -> None:
         """Apply Light or Dark warm palette to GraceWindow."""

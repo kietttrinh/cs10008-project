@@ -1,4 +1,4 @@
-<!-- source: docs/07_KNOWLEDGE_MAP.md sha256: 087060891f716b938f45b425a672627a4bbf47032a8bfff02e63e14b15456429 — update this file whenever the source changes -->
+<!-- source: docs/07_KNOWLEDGE_MAP.md sha256: d3cfb12cb2585c19e89bbfe543602324f2ea88b183244b066dd4ab4f7a9b39df — update this file whenever the source changes -->
 # 07 — Knowledge map and oral-defense questions
 
 > For students: what you need to know, where to learn it, where it applies in OGK, and common oral-defense questions with answer hints.
@@ -107,4 +107,4 @@ mindmap
 - RFC 9110/9113 (HTTP semantics / HTTP/2), RFC 6455 (WebSocket), RFC 8446 (TLS 1.3), RFC 8785 (JCS), RFC 9457 (Problem Details), RFC 9562 (UUIDv7), RFC 2606/6761 (domains reserved for testing).
 - OWASP ASVS 4.0, OWASP Password Storage Cheat Sheet.
 - Microsoft Docs: Services (Session 0 isolation), `WTSRegisterSessionNotification`, `Win32_ProcessStartTrace`, Windows Filtering Platform, `Set-DnsClientServerAddress`, `CryptProtectData` (DPAPI).
-- Decree 13/2023/NĐ-CP on personal data protection.
+- Personal Data Protection Law 91/2025/QH15 and Decree 356/2025/NĐ-CP (in force since 2026-01-01).

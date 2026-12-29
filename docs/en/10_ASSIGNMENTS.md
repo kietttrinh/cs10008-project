@@ -1,4 +1,4 @@
-<!-- source: docs/10_ASSIGNMENTS.md sha256: a41b6f01ca1cebed9c3de0c4184e845565580a6519d986910ab114e372444ce2 — update this file whenever the source changes -->
+<!-- source: docs/10_ASSIGNMENTS.md sha256: 430d8b2f1f5b6a600659ad324fc0abd0b2e1f07e3b491933d15d876891214d98 — update this file whenever the source changes -->
 # 10 — Assignments: Client · Server · UI
 
 | Role | Responsible for | Runs on | Main assignment requirements |

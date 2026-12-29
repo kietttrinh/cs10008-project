@@ -858,17 +858,18 @@ Trang dashboard là HTML dựng ở server, tải bằng `GET` trên một kết
 |---|---|---|
 | Hôm nay (90 ngày để chọn) | ≈ 37 KB | ≈ 4 KB |
 | Tuần | ≈ 10 KB | ≈ 2,1 KB |
-| Hạn mức & Lịch (lưới 7×48) | ≈ 130 KB | ≈ 5,2 KB |
+| Hạn mức & Lịch (lưới 7×48) | ≈ 159 KB | ≈ 7,8 KB |
 | Luật | ≈ 15 KB | ≈ 2,7 KB |
 | Panel yêu cầu (rỗng / 1 yêu cầu) | ≈ 0,9 / 1,7 KB | ≈ 0,5 / 0,8 KB |
 
-- **Nén quyết định độ trễ của trang Lịch:** bản thô ≈ 90 đoạn TCP, khoảng 4 RTT slow start; bản gzip 4 đoạn, vừa IW10, 1 RTT `[3-119]`…`[3-122]`. Ứng dụng không tự nén, nên cần bật `encode` ở Caddy (repo chưa có Caddyfile).
+- **Nén quyết định độ trễ của trang Lịch:** bản thô ≈ 110 đoạn TCP, khoảng 4 RTT slow start; bản gzip 6 đoạn, vừa IW10, 1 RTT `[3-119]`…`[3-122]`. Ứng dụng không tự nén, nên cần bật `encode` ở Caddy (repo chưa có Caddyfile).
 - **Lưu lịch** gửi 211 B JSON và nhận 28 B, không tải lại trang: ≈ 600 B trên Ethernet kể cả ACK (tính theo tầng từ header HPACK đo được).
 - **Một lần hỏi trả 304** ≈ 290 B trên Ethernet cả hai chiều: header HPACK chỉ 18 B và 30 B vì hầu hết đã có trong bảng động. Một trang mở tốn tối đa 1 200 lần hỏi/giờ ≈ 350 KB/giờ; tab ẩn không gửi gì.
 - **Yêu cầu hiện ra** chậm nhất ≈ 3 s + 3 RTT sau khi server lưu (hỏi + tải panel), tức ≈ 3,3 s với RTT 100 ms (ước lượng), trong mức 5 s của NT3. Script chỉ gửi `If-None-Match` khi danh sách trên màn hình đúng là danh sách mà `ETag` mô tả; nếu không, một lần tải panel hỏng sẽ bị các 304 sau đó che mất `[2-48]`. Khi đó lần hỏi kế tiếp tải lại, nên chậm thêm một vòng (≈ 6 s, đo trên Firefox).
 - **Timeout:** đọc 5 s, ghi 10 s. Không có timeout, một kết nối chết khi điện thoại chuyển Wi-Fi sang 4G làm vòng hỏi dừng hẳn `[3-86]`. Lưu lịch và quyết định gửi lại được vì idempotent; "+15 phút" thì không, nên khi POST quá hạn trang nói "không rõ" thay vì "hãy thử lại".
 - **Lệnh:** sau 202, trang đọc trạng thái mỗi 2 s, tối đa 5 lần (≈ 195 B mỗi lần). "Máy đã nhận lệnh" hiện sau ≈ 2 s + 2 RTT khi WebSocket đang mở, dù máy thực hiện sau ≈ 0,1–0,5 s.
-- **Bucket phiên (60/phút):** một cửa sổ đang hiển thị dùng 20, hai cửa sổ 40; ba cửa sổ không còn chỗ cho thao tác. Một lệnh tốn 2–6.
+- **Badge trên bộ chọn trẻ (T-127)** lấy từ `GET /children/{cid}/picker` mỗi 30 s khi trang đang hiển thị, và một lần sau mỗi thay đổi trong danh sách của trẻ đang mở (quyết định hoặc yêu cầu mới): 1,3 KB thô, ≈ 0,43 KB gzip (đo được, 2 trẻ). Như vậy tốn 2 trong 60 token mỗi phút của bucket. Yêu cầu của trẻ khác bình thường hiện ra sau tối đa 30 s + 1,5 RTT; một lần quá hạn làm thành ≈ 65 s, và menu đang mở thì chờ lượt sau. Hỏi mỗi 3 s như với trẻ đang mở sẽ tốn 20 token cho thứ phụ huynh không đang nhìn.
+- **Bucket phiên (60/phút):** một cửa sổ Hôm nay đang hiển thị dùng 22 (20 lần hỏi + 2 lần tải bộ chọn), hai cửa sổ 44; ba cửa sổ cần 66 nên sẽ gặp 429. Các trang khác của trẻ dùng 2. Một lệnh tốn 2–6, một quyết định tốn 3 (POST + panel + bộ chọn).
 
 ### 10.12 Thông báo của server cho trẻ (T-108)
 
