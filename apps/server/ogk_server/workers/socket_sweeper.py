@@ -7,7 +7,7 @@ socket would live on (it is authenticated at the handshake only) and keep receiv
 ``interval_sec`` the connected ids are looked up in the database, bypassing the 30 s cache, and the
 revoked ones are closed with ``4403``. One indexed read per connected device per round.
 
-Owner: SV-Server · Task: T-044
+Owner: SV-Server · Task: T-044, T-124
 """
 
 from __future__ import annotations
@@ -59,5 +59,5 @@ class SocketSweeper:
             try:
                 if closed := await close_revoked(self._hub, self._new_reader()):
                     log.info("revoked_sockets_closed", closed=closed)
-            except Exception:  # not CancelledError: that is a BaseException and ends the loop
-                log.error("socket_sweep_failed")
+            except Exception as exc:  # not CancelledError: that is a BaseException and ends the loop
+                log.error("socket_sweep_failed", error_class=type(exc).__name__)

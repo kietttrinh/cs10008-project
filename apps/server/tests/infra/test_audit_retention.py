@@ -181,7 +181,8 @@ async def test_f4_4_retention_step_refused_by_the_trigger_is_isolated(db: Databa
             prev = digest  # prev_hash is unique
     with capture_logs() as logs:
         assert await _prune(db, at=datetime(2099, 1, 1, tzinfo=UTC)) == 0
-    assert [e["code"] for e in logs if e["event"] == "retention_step_failed"] == ["audit"]
+    failed = [e for e in logs if e["event"] == "retention_step_failed"]
+    assert [(e["code"], e["error_class"]) for e in failed] == [("audit", "IntegrityError")]
     assert len(await _rows(db)) == 2
 
 

@@ -86,7 +86,7 @@ async def test_f5_session_cookie_makes_the_parent_the_actor(
 
 async def test_f5_no_cookie_or_unknown_cookie_is_401(call: Call, family: Family, db: Database) -> None:
     _assert_problem(await _put(call, family, {}), 401, "not_authenticated")
-    _assert_problem(await _put(call, family, {"Cookie": "ogk_sid=not-a-session"}), 401, "not_authenticated")
+    _assert_problem(await _put(call, family, {"Cookie": "__Host-ogk_sid=not-a-session"}), 401, "not_authenticated")
     assert await _written(db) == (0, 0)
 
 

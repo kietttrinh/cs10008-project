@@ -3,7 +3,7 @@
 The same loop as ``IdleDeviceWorker``: a failing round logs one line and the next round tries again.
 Only cancellation (server shutdown) ends it.
 
-Owner: SV-Server · Task: T-085
+Owner: SV-Server · Task: T-085, T-124
 """
 
 from __future__ import annotations
@@ -35,6 +35,6 @@ class MailRowSweeper:
         while True:
             try:
                 await self._sweep()
-            except Exception:  # not CancelledError: that is a BaseException and ends the loop
-                log.error("mail_rows_round_failed")
+            except Exception as exc:  # not CancelledError: that is a BaseException and ends the loop
+                log.error("mail_rows_round_failed", error_class=type(exc).__name__)
             await self._sleep(self._interval)

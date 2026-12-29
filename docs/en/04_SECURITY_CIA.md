@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: fbe948544a6b22abf3b40bf039eb0ef6fea588bcf3a99b4f3161b9cdb33908b5 — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: 30b4bc46681c8c88184204b6e15f3302f31eecc88a22bbca9a292f8f1e996597 — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -226,7 +226,7 @@ Synchronizer token: each session has a `csrf_secret`; templates embed `<meta nam
 
 **Before login** there is no session. The login form (T-050) uses a pre-session token with `purpose` `login`, issued by the `/login` page; `POST /auth/login` checks the token and `Origin` before reading the body, and on success clears the `__Host-ogk_pre` cookie and issues a new session with its own `csrf_secret` (a session cookie the browser sent is never reused, which prevents session fixation). Registration and forgot password (T-085): the four pages `/register`, `/complete-signup`, `/forgot-password`, `/reset-password` set the cookie `__Host-ogk_pre` (random nonce; `Secure; HttpOnly; SameSite=Strict; Path=/`, 1 h) and embed the token `issued.HMAC-SHA256(csrf_key, purpose|nonce|issued)`, where `issued` is the server's monotonic time when the page was served and `purpose` names the form (a token for one form is not accepted by another). The POST recomputes it and compares with `hmac.compare_digest`, refuses a token older than 3600 s, and checks `Origin`/`Referer`: the `Origin` must equal `OGK_PUBLIC_ORIGIN`, the same value the mailed links are built from. The two forms that send mail use `issued` as a time trap (a submit less than 2 s after the page was served is dropped silently). `csrf_key` is generated at startup and kept only in RAM (a restart expires the pages that are open). After registration the new session gets its own `csrf_secret`.
 
-### 5.7 Security headers (Caddy)
+### 5.7 Security headers (app and Caddy)
 
 ```caddy
 header {
@@ -238,6 +238,10 @@ header {
   -Server
 }
 ```
+
+The app sends these headers itself too, on every HTTP response including the 500 page (T-124, `infra/security_headers.py`), plus `X-Frame-Options: DENY` for browsers that do not know `frame-ancestors`; a mistake in the Caddy configuration therefore does not remove the protection. Caddy's `header` block overwrites the app's values, so each header reaches the browser once; a test compares the two. HSTS is sent only when `OGK_PUBLIC_ORIGIN` is https. Caddy's block is still needed for the error page Caddy serves while the app is down.
+
+**The session cookie** is named `__Host-ogk_sid` (T-124): the browser refuses a cookie of that name from another subdomain or over plain HTTP, so nobody can plant their own session in a parent's browser.
 
 Self-host HTMX/Alpine/Chart.js (no CDN) → matches the CSP and the "no data sent to third parties" principle (a CDN also sees the parent's IP and Referer).
 

@@ -4,7 +4,7 @@ The pairing consent names one exact text of PRIVACY.md. The label is derived fro
 PR that edits PRIVACY.md changes it without touching any code, and it cannot drift from the text
 the server runs with.
 
-Owner: SV-Server · Task: T-050, T-105
+Owner: SV-Server · Task: T-050, T-105, T-124
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from ogk_server.application.enroll import CONSENT_VERSION, PRIVACY_FILE, consent_version_of, load_consent_version
+from ogk_server.auth.sessions import MFA_COOKIE, SESSION_COOKIE
 
 REPO_PRIVACY = Path(__file__).resolve().parents[4] / "PRIVACY.md"
 
@@ -29,6 +30,13 @@ LEGACY_CONSENT_LABELS = {
     "2026-12-22": "b64feb3655ab0e26129ac6306e6c4e852b8c47e7c81c2d32b90474f427d27b5f",  # pragma: allowlist secret
     "2026-12-23": "e5d02703a95bd879457d5ede8bab89d96e0d5448176f20c3942d776e2f7f9ab0",  # pragma: allowlist secret
 }
+
+
+@pytest.mark.parametrize("path", [REPO_PRIVACY, REPO_PRIVACY.parent / "docs" / "en" / "PRIVACY.md"])
+def test_f5_privacy_names_the_real_session_cookies(path: Path) -> None:
+    """A renamed cookie must not leave PRIVACY.md naming one that no longer exists (T-124)."""
+    text = path.read_text(encoding="utf-8")
+    assert f"`{SESSION_COOKIE}`" in text and f"`{MFA_COOKIE}`" in text
 
 
 def test_f5_consent_version_is_privacy_hash() -> None:

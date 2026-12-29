@@ -216,7 +216,7 @@ async def test_f3_2_one_failing_child_does_not_stop_the_others(
     assert await _rows(db, bad.child_id) == {}
     assert len(await _rows(db, good.child_id)) == 1
     failures = [entry for entry in logs if entry["event"] == "rollup_child_failed"]
-    assert [entry["child_id"] for entry in failures] == [str(bad.child_id)]
+    assert [(e["child_id"], e["error_class"]) for e in failures] == [(str(bad.child_id), "RuntimeError")]
     assert "secret-subject" not in repr(logs)  # never the subject (CLAUDE.md logging rule)
 
 

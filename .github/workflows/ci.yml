@@ -11,6 +11,8 @@ permissions:
   contents: read
 env:
   PYTHONUTF8: "1"         # Windows runners default to cp1252 for piped output; tools print non-ASCII (e.g. lint-imports contract names)
+  OGK_REQUIRE_TRAY: "1"   # the tray tests fail instead of being skipped when PySide6 is missing (T-124)
+  QT_QPA_PLATFORM: offscreen
 
 jobs:
   check-linux:
@@ -25,6 +27,8 @@ jobs:
         with: { python-version-file: ".python-version" }
       - name: Install reference deps
         run: pip install -r reference/requirements.txt
+      - name: Libraries Qt needs to start (tray tests)
+        run: sudo apt-get update -q && sudo apt-get install -y -q libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
       - name: Setup (uv sync if pyproject exists)
         run: python tools/dev.py setup
       - name: Check (same as local)

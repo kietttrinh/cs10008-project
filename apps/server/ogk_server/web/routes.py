@@ -784,7 +784,7 @@ async def demo_request_decide(
         devices=base.devices,
     )
     toast_key = "dash.reports.req_approved_toast" if decision == "approve" else "dash.reports.req_rejected_toast"
-    toast_level = "success" if decision == "approve" else "error"
+    toast_level: Literal["success", "error"] = "success" if decision == "approve" else "error"
     resp = templates.TemplateResponse(
         request=request,
         name="_requests.html",

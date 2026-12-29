@@ -309,7 +309,7 @@ async def test_f6_2_locale_with_session_requires_session_csrf(
 
 async def test_f6_2_locale_is_rate_limited_per_ip(call: Call) -> None:
     """A made-up session cookie costs a database read, so the per-IP bucket is taken first (04 §5.2, S2)."""
-    junk = {"Cookie": "ogk_sid=made-up"}
+    junk = {"Cookie": "__Host-ogk_sid=made-up"}
     for _ in range(300):
         assert (await call("POST", "/web/prefs/locale", headers=junk, data={"locale": "en"})).status_code == 403
     limited = await call("POST", "/web/prefs/locale", headers=junk, data={"locale": "en"})

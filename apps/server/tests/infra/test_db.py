@@ -1,6 +1,6 @@
 """Async database access: SQLite pragmas and session behaviour (requests go through get_uow).
 
-Owner: SV-Server · Task: T-011, T-050
+Owner: SV-Server · Task: T-011, T-050, T-124
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
     from conftest import HoldWriteLock
 
-NOT_BLOCKED_SEC = 2.0  # well under the 5 s SQLite busy timeout: "did not queue on the write lock"
+NOT_BLOCKED_SEC = 2.0  # well under the 10 s SQLite busy timeout: "did not queue on the write lock"
 
 # The `db` fixture (fresh SQLite file with every table) comes from tests/conftest.py.
 
@@ -40,6 +40,14 @@ async def test_file_database_uses_wal(db: Database) -> None:
     """WAL lets the dashboard read while an agent request writes (02 §2)."""
     async with db.sessions() as session:
         assert (await session.execute(text("PRAGMA journal_mode"))).scalar_one() == "wal"
+
+
+async def test_f6_every_connection_waits_10_s_for_the_lock_and_syncs_each_commit(db: Database) -> None:
+    """Both kinds of session. ``FULL`` (2): a power cut never loses a commit the agent was told about (T-124)."""
+    for factory in (db.sessions, db.read_sessions):
+        async with factory() as session:
+            assert (await session.execute(text("PRAGMA busy_timeout"))).scalar_one() == 10_000
+            assert (await session.execute(text("PRAGMA synchronous"))).scalar_one() == 2
 
 
 async def test_a_device_for_a_missing_parent_is_refused(db: Database) -> None:

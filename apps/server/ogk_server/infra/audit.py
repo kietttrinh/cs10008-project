@@ -252,8 +252,8 @@ class SqlAuditRepo:
         if not prefix:
             return PruneResult(0, None, None)
         last = prefix[-1]
-        stmt = delete(AuditLog).where(AuditLog.seq <= last.seq).execution_options(synchronize_session=False)
-        await self._s.execute(stmt)
+        done = delete(AuditLog).where(AuditLog.seq <= last.seq).execution_options(synchronize_session=False)
+        await self._s.execute(done)
         return PruneResult(len(prefix), last.seq, last.hash)
 
     async def latest_prune(self) -> tuple[int, bytes] | None:
@@ -283,7 +283,7 @@ class SqlAuditRepo:
 
     async def missing_triggers(self) -> tuple[str, ...]:
         """The append-only triggers (D1) that are no longer on ``audit_log``, sorted; ``()`` when all are there."""
-        dialect = self._s.bind.dialect.name
+        dialect = self._s.get_bind().dialect.name
         if dialect == "sqlite":
             sql = "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'audit_log'"
         else:
