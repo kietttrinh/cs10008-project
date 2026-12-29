@@ -280,3 +280,13 @@ def test_nt6_lock_help_text_is_true_for_every_help_site() -> None:
     )
     assert Translator(locale="en").t("lock.help.panel_body", domain="ogk.lan").startswith("OGK never blocks ogk.lan.")
     assert "sites accessible" not in Translator(locale="en").t("dash.docs.tray_lock_body")
+
+
+def test_t123_scripts_send_the_consent_and_use_the_servers_year() -> None:
+    """``extra="forbid"`` and required fields: script and server must agree (spec T-123 §3 A)."""
+    static = REPO_ROOT / "apps" / "server" / "ogk_server" / "web" / "static"
+    profiles = (static / "profiles_page.js").read_text(encoding="utf-8")
+    assert profiles.count("child_consent_confirmed") == 2  # add a child, create a code
+    assert '"child_consent_required"' in profiles
+    assert "getFullYear" not in profiles  # the browser's clock may be in another year
+    assert "payload.consent_accepted = true" in (static / "auth_request.js").read_text(encoding="utf-8")

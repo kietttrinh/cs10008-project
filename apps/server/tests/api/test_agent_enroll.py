@@ -42,7 +42,7 @@ AGENT_IP = "203.0.113.7"
 
 async def _issue(db: Database, clock: FixedClock, family: Family) -> str:
     issued = await IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)(
-        Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, None
+        Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, None, child_consent=True
     )
     return issued.code
 
