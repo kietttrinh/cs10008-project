@@ -2,6 +2,7 @@
 name = "ogk-server"
 version = "0.1.0"
 description = "Server: API + use case + DB (SV-Server), dashboard templates/static (SV-UI)"
+license = { text = "MIT" }
 requires-python = ">=3.12"
 dependencies = [
   "ogk-core",

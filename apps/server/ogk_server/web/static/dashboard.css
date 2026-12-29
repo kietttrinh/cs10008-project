@@ -1182,3 +1182,85 @@ input::placeholder {
 .error-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .error-actions .btn { flex: 1 1 140px; }
 .error-actions .btn[hidden] { display: none; }
+
+/* T-121: Consent checkboxes, device warning flags, and parent audit table. */
+.badge-warn {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+.consent-check-field[hidden] { display: none; }
+.checkbox-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.9rem;
+  line-height: 1.45;
+  cursor: pointer;
+}
+.checkbox-label input[type="checkbox"] {
+  width: auto;
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+.audit-table-wrap {
+  overflow-x: auto;
+}
+.audit-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+.audit-table th,
+.audit-table td {
+  padding: 10px 8px;
+  border-bottom: 1px solid var(--border-soft);
+  text-align: left;
+  vertical-align: top;
+}
+.audit-table th {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.audit-kv {
+  display: inline-block;
+  margin-right: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+}
+.mono { font-family: var(--font-mono); font-size: 0.84rem; }
+.app-picker-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.checkbox-label span label { display: inline; font-weight: inherit; }
+.app-exact { flex: 1 1 100%; }
+.app-exact[hidden] { display: none; }
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--primary-text);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.legal-dialog {
+  width: min(92vw, 640px);
+  max-height: 85vh;
+  margin: auto;
+  border: 1px solid var(--border-soft);
+  color: var(--text);
+}
+.legal-dialog[open] { display: flex; flex-direction: column; gap: 12px; }
+.legal-dialog::backdrop { background: rgba(7, 14, 20, 0.65); }
+.legal-dialog h2 { margin: 0; }
+.legal-body { overflow-y: auto; min-height: 0; padding-right: 12px; line-height: 1.55; }
+.legal-body h3 { margin: 14px 0 4px; font-size: 1rem; }
+.legal-body p { margin: 0; }

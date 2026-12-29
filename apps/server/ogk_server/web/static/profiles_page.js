@@ -399,6 +399,26 @@
     if (copied && statusEl) statusEl.textContent = msg("copied");
   };
 
+  const syncChildConsentVisibility = () => {
+    const select = root.querySelector("[data-birth-year-select]");
+    const wrap = root.querySelector("[data-child-consent-wrap]");
+    const box = root.querySelector("[data-child-consent-7plus]");
+    if (!select || !wrap) return;
+    const birthYear = Number.parseInt(select.value || "", 10);
+    const refYear = new Date().getFullYear();
+    const needsChildConsent = Number.isFinite(birthYear) && refYear - birthYear >= 7;
+    wrap.hidden = !needsChildConsent;
+    if (box) {
+      box.required = needsChildConsent;
+      if (!needsChildConsent) box.checked = false;
+    }
+  };
+
+  root.addEventListener("change", (ev) => {
+    if (ev.target.matches("[data-birth-year-select]")) syncChildConsentVisibility();
+  });
+  syncChildConsentVisibility();
+
   root.addEventListener("submit", async (ev) => {
     const form = ev.target.closest("[data-add-child-form]");
     if (!form) return;
@@ -407,10 +427,16 @@
     const btn = form.querySelector('button[type="submit"]');
     const nameInput = form.querySelector('input[name="display_name"]');
     const yearInput = form.querySelector('select[name="birth_year"]');
+    const consentBox = form.querySelector("[data-child-consent-7plus]");
     const displayName = (nameInput?.value || "").trim();
     const birthYear = Number.parseInt(yearInput?.value || "", 10);
     if (!displayName || displayName.length > 32 || !Number.isFinite(birthYear)) {
       showBanner(msg("err-invalid"), "error");
+      return;
+    }
+    if (new Date().getFullYear() - birthYear >= 7 && consentBox && !consentBox.checked) {
+      showBanner(msg("err-child-consent"), "error");
+      consentBox.focus();
       return;
     }
     if (btn) btn.disabled = true;
@@ -489,6 +515,12 @@
     }
     if (target.hasAttribute("data-create-code")) {
       hideBanner();
+      const consentBox = target.closest("[data-consent-box]")?.querySelector("[data-pair-child-consent]");
+      if (consentBox && !consentBox.checked) {
+        showBanner(msg("err-child-consent"), "error");
+        consentBox.focus();
+        return;
+      }
       const childId = target.getAttribute("data-child-id") || "";
       const childName = target.getAttribute("data-child-name") || "";
       const consentVersion = root.getAttribute("data-consent-version") || "";

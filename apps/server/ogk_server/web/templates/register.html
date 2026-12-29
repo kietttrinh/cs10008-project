@@ -17,6 +17,7 @@
     data-auth-request="signup"
     data-locale="{{ lang }}"
     data-err-email-invalid="{{ t('auth.register.error.email_invalid') }}"
+    data-err-consent-required="{{ t('auth.register.error.consent_required') }}"
     data-err-expired="{{ t('auth.register.error.expired') }}"
     data-err-rate-limited="{{ t('auth.error.rate_limited', seconds='{seconds}') }}"
     data-err-server-busy="{{ t('auth.error.server_busy') }}"
@@ -26,18 +27,43 @@
       <label for="register-email">{{ t('auth.register.email') }}</label>
       <input id="register-email" name="email" type="email" autocomplete="email" required maxlength="254">
     </div>
+    <div class="field consent-check-field">
+      <div class="checkbox-label">
+        <input id="register-consent" name="consent" type="checkbox" required aria-labelledby="register-consent-text">
+        <span id="register-consent-text">
+          <label for="register-consent">{{ t('auth.register.consent_label') }}</label>
+          <button class="link-button" type="button" aria-haspopup="dialog" data-dialog-open="terms-dialog">{{ t('legal.terms.title') }}</button>
+          {{ t('auth.register.consent_and') }}
+          <button class="link-button" type="button" aria-haspopup="dialog" data-dialog-open="privacy-dialog">{{ t('legal.privacy.title') }}</button>.
+        </span>
+      </div>
+    </div>
     <div class="hp-field" aria-hidden="true">
       <label for="register-homepage">{{ t('auth.form.honeypot_label') }}</label>
       <input id="register-homepage" name="homepage" type="text" tabindex="-1" autocomplete="off" maxlength="256">
     </div>
-    <button class="btn btn-primary btn-full" type="submit">{{ t('auth.register.submit') }}</button>
+    <button class="btn btn-primary btn-full" type="submit" disabled data-consent-submit>{{ t('auth.register.submit') }}</button>
   </form>
 
   <div class="auth-links">
     <a class="auth-link" href="/login">{{ t('auth.register.have_account') }}</a>
   </div>
 </section>
+
+{% for name in ('terms', 'privacy') %}
+<dialog id="{{ name }}-dialog" class="card legal-dialog" aria-labelledby="{{ name }}-dialog-title">
+  <h2 id="{{ name }}-dialog-title">{{ t('legal.' ~ name ~ '.title') }}</h2>
+  <div class="legal-body" tabindex="0" role="region" aria-labelledby="{{ name }}-dialog-title">
+    {% for i in range(1, 9) %}
+    <h3>{{ i }}. {{ t('legal.' ~ name ~ '.s' ~ i ~ '_title') }}</h3>
+    <p>{{ t('legal.' ~ name ~ '.s' ~ i ~ '_body') }}</p>
+    {% endfor %}
+  </div>
+  <button class="btn btn-primary btn-full" type="button" data-dialog-close>{{ t('common.close') }}</button>
+</dialog>
+{% endfor %}
 {% endblock %}
 {% block scripts %}
 <script src="/web/static/auth_request.js" defer></script>
+<script src="/web/static/legal_dialog.js" defer></script>
 {% endblock %}

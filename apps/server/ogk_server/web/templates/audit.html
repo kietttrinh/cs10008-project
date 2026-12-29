@@ -1,1 +1,61 @@
-{# audit.html — Owner: SV-UI. All strings via t('key'); data from web/viewmodels.py. TODO: T-020/T-043/T-072 #}
+{# audit.html — Owner: SV-UI · Task: T-121. Parent audit & change log page.
+   Context: vm = AuditPageVM, rows = report_presenter.present_audit(vm, tr). #}
+{% extends 'base.html' %}
+{% block title %}{{ t('dash.audit.title') }} · {{ t('app.name') }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{{ t('dash.audit.title') }}</h1>
+    <p class="muted">{{ t('dash.audit.subtitle') }}</p>
+  </div>
+  <span class="badge {{ 'badge-ok' if vm.chain_valid else 'badge-warn' }}" data-audit-chain>
+    {{ t('dash.audit.chain_ok') if vm.chain_valid else t('dash.audit.chain_broken') }}
+  </span>
+</div>
+
+<section class="card">
+  {% if rows %}
+  <div class="audit-table-wrap">
+    <table class="audit-table">
+      <thead>
+        <tr>
+          <th scope="col">{{ t('dash.audit.col_time') }}</th>
+          <th scope="col">{{ t('dash.audit.col_actor') }}</th>
+          <th scope="col">{{ t('dash.audit.col_action') }}</th>
+          <th scope="col">{{ t('dash.audit.col_target') }}</th>
+          <th scope="col">{{ t('dash.audit.col_detail') }}</th>
+          <th scope="col">{{ t('dash.audit.col_ip') }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}{% set entry = row.entry %}
+        <tr data-audit-seq="{{ entry.seq }}">
+          <td>{{ row.time_text }}</td>
+          <td>{{ entry.actor_display if entry.actor_display else t('dash.audit.actor_system') }}</td>
+          <td><span class="cat-badge">{{ entry.action_code }}</span></td>
+          <td>{{ entry.target or '—' }}</td>
+          <td class="muted">
+            {% if entry.new_summary %}
+              {% for k, v in entry.new_summary.items() %}
+              <span class="audit-kv">{{ k }}={{ v }}</span>
+              {% endfor %}
+            {% else %}
+              —
+            {% endif %}
+          </td>
+          <td class="mono">{{ entry.ip or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if vm.next_before_seq is not none %}
+  <div class="actions-row">
+    <a class="btn btn-secondary" href="?before_seq={{ vm.next_before_seq }}">{{ t('dash.audit.load_more') }}</a>
+  </div>
+  {% endif %}
+  {% else %}
+  <p class="muted">{{ t('dash.audit.empty') }}</p>
+  {% endif %}
+</section>
+{% endblock %}

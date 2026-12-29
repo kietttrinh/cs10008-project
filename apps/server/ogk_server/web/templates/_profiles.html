@@ -21,6 +21,13 @@
         <span class="badge {{ 'badge-ok' if pc.online else 'badge-muted' }}">
           {{ t('dash.reports.device_online') if pc.online else t('dash.reports.device_offline') }}
         </span>
+        {% if pc.flags is defined and pc.flags %}
+        {% for flag in pc.flags %}
+        {% if flag in ('clock_tamper', 'tray_unavailable') %}
+        <span class="badge badge-warn" data-device-flag="{{ flag }}">{{ t('dash.device.flag.' ~ flag) }}</span>
+        {% endif %}
+        {% endfor %}
+        {% endif %}
         <span class="muted pc-last-seen">{{ t('dash.reports.device_last_seen', when=pc.last_seen_text) }}</span>
       </div>
       <button
@@ -60,6 +67,10 @@
   <div class="consent-box pair-split" data-consent-box hidden>
     <div class="pair-left">
       <p>{{ t('dash.profiles.consent_short', name=child.name) }}</p>
+      <label class="checkbox-label consent-check-field">
+        <input type="checkbox" data-pair-child-consent>
+        <span>{{ t('dash.profiles.child_consent_7plus') }}</span>
+      </label>
       <div class="inline-controls">
         <button
           type="button"
@@ -151,11 +162,17 @@
     </div>
     <div class="field">
       <label for="child-birth-year">{{ t('dash.profiles.birth_year') }}</label>
-      <select id="child-birth-year" name="birth_year" required>
+      <select id="child-birth-year" name="birth_year" required data-birth-year-select>
         {% for yr in vm.birth_years %}
         <option value="{{ yr }}">{{ yr }}</option>
         {% endfor %}
       </select>
+    </div>
+    <div class="field consent-check-field" data-child-consent-wrap hidden>
+      <label class="checkbox-label" for="child-consent-7plus">
+        <input id="child-consent-7plus" type="checkbox" name="child_consent_7plus" data-child-consent-7plus>
+        <span>{{ t('dash.profiles.child_consent_7plus') }}</span>
+      </label>
     </div>
     <div>
       <button type="submit" class="btn btn-primary btn-sm">{{ t('dash.profiles.add_child') }}</button>

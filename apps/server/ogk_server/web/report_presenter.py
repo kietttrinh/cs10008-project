@@ -15,7 +15,15 @@ from typing import Any
 
 from ogk_core.i18n.translator import Translator
 
-from ogk_server.web.viewmodels import ChildTodayVM, DeviceVM, RequestVM, UsageItem, WeekVM
+from ogk_server.web.viewmodels import (
+    AuditEntryVM,
+    AuditPageVM,
+    ChildTodayVM,
+    DeviceVM,
+    RequestVM,
+    UsageItem,
+    WeekVM,
+)
 
 RETENTION_DAYS = 90
 
@@ -30,6 +38,9 @@ class UsageRowView:
     percent: int
 
 
+_KNOWN_DEVICE_FLAGS = ("clock_tamper", "tray_unavailable")
+
+
 @dataclass(frozen=True)
 class DeviceRowView:
     id: str
@@ -37,6 +48,7 @@ class DeviceRowView:
     online: bool
     last_seen_text: str
     policy_version: int | None
+    flags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -103,6 +115,17 @@ def _format_iso_dt(raw: str, tr: Translator, zone: tzinfo | None = None) -> str:
         return raw
 
 
+@dataclass(frozen=True)
+class AuditRowView:
+    time_text: str
+    entry: AuditEntryVM
+
+
+def present_audit(vm: AuditPageVM, tr: Translator) -> list[AuditRowView]:
+    """Rows of ``audit.html`` (F6.5); ``entry.ts`` already carries the child's local offset."""
+    return [AuditRowView(_format_iso_dt(entry.ts, tr), entry) for entry in vm.entries]
+
+
 def _format_day_label(raw_iso: str, tr: Translator) -> str:
     try:
         d = date.fromisoformat(raw_iso)
@@ -146,6 +169,7 @@ def _device_rows(
             online=d.online,
             last_seen_text=_format_iso_dt(d.last_seen, tr, zone),
             policy_version=d.policy_version,
+            flags=tuple(flag for flag in _KNOWN_DEVICE_FLAGS if flag in d.flags),
         )
         for d in devices
     ]

@@ -1,0 +1,57 @@
+OGK — Third-Party Open-Source Software Notices
+==============================================
+
+OGK itself is licensed under the MIT License (see LICENSE in the repository root).
+OGK distributes or depends on the following third-party open-source components.
+Full texts of the copyleft and notice-requiring licenses are shipped alongside
+this file in the `licenses/` directory (and installed to `{app}\licenses\` on Windows).
+
+Note on Qt WebEngine / Chromium
+-------------------------------
+OGK does NOT use, link against, or distribute `PySide6_WebEngine` or Chromium.
+The NT6 emergency help panel in the lock screen uses native Qt Widgets only.
+
+1. Qt / PySide6 / Shiboken6 (LGPL-3.0-only / GPL-3.0-only)
+----------------------------------------------------------
+- Upstream project: The Qt Company / Qt for Python
+- License: GNU Lesser General Public License v3.0 (see `LGPL-3.0.txt`)
+  and GNU General Public License v3.0 (see `GPL-3.0.txt`)
+- Source code availability (LGPLv3 §4):
+  - PySide6 / Shiboken6 source: https://code.qt.io/cgit/pyside/pyside-setup.git/
+  - Qt source archives: https://download.qt.io/official_releases/qt/
+- Compliance note: OGK dynamically links against the unmodified PySide6 / Qt
+  shared libraries distributed in the `ogk-tray` directory, allowing users to
+  inspect or replace those shared libraries in accordance with LGPLv3.
+
+2. PyInstaller (GPL-2.0-or-later with Bootloader Exception)
+-----------------------------------------------------------
+- Upstream project: https://pyinstaller.org/
+- License: GPL with PyInstaller Bootloader Exception (see `PyInstaller-COPYING.txt`
+  and `GPL-3.0.txt`)
+- Usage: Freezing `ogk-service.exe` and `ogk-tray.exe` for Windows distribution.
+
+3. Mozilla Public Suffix List (`data/public_suffix_snapshot.dat`)
+-----------------------------------------------------------------
+- Upstream project: https://publicsuffix.org/
+- License: Mozilla Public License 2.0 (see `MPL-2.0.txt`)
+- Usage: Offline eTLD+1 domain extraction for `domain_query` events.
+
+4. Apache-2.0 Licensed Components (see `Apache-2.0.txt`)
+--------------------------------------------------------
+- cryptography (Apache-2.0 OR BSD-3-Clause) — https://cryptography.io/
+- tzdata (Apache-2.0) — https://github.com/python/tzdata
+- structlog (Apache-2.0 OR MIT) — https://www.structlog.org/
+
+5. Self-Hosted UI Assets
+------------------------
+- Lucide Icons (ISC License) — see `apps/server/ogk_server/web/static/icons/LICENSE-LUCIDE_ICONS.txt`
+- Be Vietnam Pro (SIL Open Font License 1.1) — self-hosted TTF
+- IBM Plex Mono (SIL Open Font License 1.1) — self-hosted TTF
+
+6. Other Permissive Python Dependencies (MIT / BSD / PSF-2.0)
+-------------------------------------------------------------
+- FastAPI, Starlette, Pydantic, pydantic-settings, SQLAlchemy, Alembic, aiosqlite,
+  argon2-cffi, PyJWT, PyOTP, wmi (MIT)
+- Uvicorn, Jinja2, Babel, httpx, httpcore, websockets, psutil, dnslib, segno,
+  python-multipart (BSD-3-Clause / BSD-2-Clause)
+- pywin32 (PSF-2.0)

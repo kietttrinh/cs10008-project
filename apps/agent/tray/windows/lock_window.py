@@ -1,6 +1,6 @@
-"""LockScreenWindow: full-screen NT1/NT3/NT4/NT6 lock overlay with restricted WebView and scrollable NT6 menu.
+"""LockScreenWindow: full-screen NT1/NT3/NT4/NT6 lock overlay with native Qt NT6 help panel.
 
-Owner: SV-UI · Task: T-080
+Owner: SV-UI · Task: T-080, T-121
 """
 
 from __future__ import annotations
@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from ogk_core.protocol import ipc
-from PySide6.QtCore import QPoint, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QActionGroup, QCloseEvent, QGuiApplication, QKeyEvent, QScreen
 from PySide6.QtWidgets import (
     QFrame,
@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from tray import icons, theme
-from tray.windows.lock_presenter import LockScreenPresenter, LockSnapshot, is_allowed_help_url
+from tray.windows.lock_presenter import LockScreenPresenter, LockSnapshot
 
 
 def _build_lock_stylesheet(p: theme.Palette) -> str:
@@ -187,30 +187,6 @@ def _plain_label(obj_name: str, parent: QWidget, *, wrap: bool = True) -> QLabel
     return lbl
 
 
-def _create_restricted_web_view(parent: QWidget, allowed_fn: Callable[[], tuple[str, ...]]) -> QWidget | None:
-    """Create a QWebEngineView locked strictly to allowed_fn() HTTPS domains (no address bar, no popups)."""
-    try:
-        from PySide6.QtWebEngineCore import QWebEnginePage
-        from PySide6.QtWebEngineWidgets import QWebEngineView
-    except ImportError:
-        return None
-
-    class _Nt6RestrictedPage(QWebEnginePage):
-        def acceptNavigationRequest(self, url: QUrl | str, nav_type: object, is_main_frame: bool) -> bool:
-            raw_url = url.toString() if isinstance(url, QUrl) else url
-            return is_allowed_help_url(raw_url, allowed_fn())
-
-        def createWindow(self, _window_type: object) -> QWebEnginePage | None:  # type: ignore[override]
-            return None
-
-    view = QWebEngineView(parent)
-    view.setPage(_Nt6RestrictedPage(view))
-    view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
-    view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-    view.setMinimumHeight(460)
-    return view
-
-
 class _SecondaryLockCover(QWidget):
     """Calm dark cover for secondary monitors while primary LockScreenWindow is active."""
 
@@ -260,13 +236,13 @@ class LockScreenWindow(QWidget):
         presenter: LockScreenPresenter,
         parent: QWidget | None = None,
         *,
-        enable_web_view: bool = True,
+        enable_web_view: bool = False,
     ) -> None:
         super().__init__(parent)
         self.presenter = presenter
         self._dark = False
         self._theme_mode = "system"
-        self._enable_web_view = enable_web_view
+        _ = enable_web_view  # kept for caller compatibility; NT6 help uses native Qt Widgets (T-121)
         self.setObjectName("lockBackdrop")
         self.setWindowFlags(_OVERLAY_FLAGS)
         self.setStyleSheet(_STYLESHEET)
@@ -275,7 +251,6 @@ class LockScreenWindow(QWidget):
         self._secondary_covers: list[_SecondaryLockCover] = []
         self.web_view: QWidget | None = None
         self._rendered_domains: tuple[str, ...] = ()
-        self._loaded_help_url: str = ""
         self._build_ui()
         self._apply(self.presenter.snapshot())
 
@@ -455,37 +430,16 @@ class LockScreenWindow(QWidget):
         self._help_panel_layout.addWidget(self.help_panel_body)
         return panel
 
-    def _ensure_web_view(self) -> QWidget | None:
-        if not self._enable_web_view:
-            return None
-        if self.web_view is None:
-            self.web_view = _create_restricted_web_view(self.help_panel, lambda: self.presenter.help_domains)
-            if self.web_view is not None:
-                self._help_panel_layout.addWidget(self.web_view, 1)
-        return self.web_view
-
     def _sync_help_view(self, snap: LockSnapshot) -> None:
         showing_help = bool(snap.selected_help_domain)
         self.card.setVisible(not showing_help)
         self.help_panel.setVisible(showing_help)
         self.help_panel_title.setText(snap.selected_help_domain)
         self.help_panel_body.setText(snap.help_panel_body)
+        self.help_panel_body.setVisible(showing_help)
         self.close_help_btn.setText(snap.close_help_label)
         for domain, btn in self.help_buttons.items():
             btn.setChecked(domain == snap.selected_help_domain)
-        if showing_help:
-            wv = self._ensure_web_view()
-            if wv is not None:
-                self.help_panel_body.setVisible(False)
-                wv.setVisible(True)
-                if self._loaded_help_url != snap.selected_help_url:
-                    self._loaded_help_url = snap.selected_help_url
-                    wv.setUrl(QUrl(snap.selected_help_url))  # type: ignore[attr-defined]
-            else:
-                self.help_panel_body.setVisible(True)
-        elif self.web_view is not None and self._loaded_help_url:
-            self._loaded_help_url = ""
-            self.web_view.setUrl(QUrl("about:blank"))  # type: ignore[attr-defined]
 
     def _open_help(self, domain: str) -> None:
         self._apply(self.presenter.select_help_domain(domain))
@@ -611,9 +565,6 @@ class LockScreenWindow(QWidget):
         self._apply(self.presenter.snapshot())
 
     def dismiss(self) -> None:
-        if self.web_view is not None and self._loaded_help_url:
-            self._loaded_help_url = ""
-            self.web_view.setUrl(QUrl("about:blank"))  # type: ignore[attr-defined]
         self._clear_secondary_covers()
         self.hide()
 
