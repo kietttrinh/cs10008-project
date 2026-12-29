@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 ErrorCode = Literal["config_unreadable", "config_malformed", "config_unknown_key", "config_bad_value"]
 
 _MAX_CONFIG_BYTES = 64 * 1024  # 64 KB upper bound protects against accidental huge files
+_DEFAULT_LOCK_MODE: Literal["windows", "overlay"] = "overlay"
 _STRATEGY_RE = re.compile(r"^[a-z_]{1,32}$")
 _ALLOWED_KEYS = frozenset(
     {
@@ -95,9 +96,9 @@ class AgentConfig:
     allow_proxy: bool = False
     ca_file: str | None = None
     spki_pins: list[str] | None = None
-    # "windows": the tray calls the Windows lock. "overlay": the tray draws the lock screen
-    # (T-079). Chosen here explicitly; the agent never falls back from one to the other.
-    lock_mode: Literal["windows", "overlay"] = "windows"
+    # The overlay is the default because it explains the lock and lets the child ask for more time.
+    # An administrator can select "windows" as a backup. The agent never switches modes on its own.
+    lock_mode: Literal["windows", "overlay"] = _DEFAULT_LOCK_MODE
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "device_id", _validate_optional_uuid(self.device_id))
@@ -244,7 +245,7 @@ def _build_config(data: dict[str, Any]) -> AgentConfig:
         dot_pins=_decode_pin_list(data.get("dot_pin_sha256")),
         ca_file=data.get("ca_file"),
         spki_pins=data.get("spki_pins"),
-        lock_mode=data.get("lock_mode", "windows"),
+        lock_mode=data.get("lock_mode", _DEFAULT_LOCK_MODE),
     )
 
 

@@ -14,6 +14,8 @@ from pydantic import ValidationError
 from tray.desktop import DesktopMonitor, normalize_exe_name
 
 _VALID_VIEWS = frozenset({"today", "rules", "changes"})
+# A healthy service sends a status every 5-6 s, so 15 s of silence means more than one update is lost.
+SILENT_LIMIT_TICKS = 15
 
 log = structlog.get_logger(__name__)
 
@@ -23,6 +25,35 @@ class TrayBridgePort(Protocol):
 
     def send(self, msg: ipc.TrayToService) -> None: ...
     def stop(self) -> None: ...
+
+
+class ServiceWatchdog:
+    """Counts 1 s ticks without a service frame while the lock screen is up. Owner: SV-UI · Task: T-119
+
+    It counts ticks instead of reading a clock: a sleeping PC delivers no ticks, so
+    waking up cannot look like a long silence and release a valid lock.
+    """
+
+    def __init__(self, limit: int = SILENT_LIMIT_TICKS) -> None:
+        self._limit = limit
+        self._silent_ticks = 0
+
+    def reset(self) -> None:
+        """Start counting again from zero."""
+        self._silent_ticks = 0
+
+    def frame_received(self) -> None:
+        """Any frame proves the service is alive."""
+        self.reset()
+
+    def tick(self, lock_active: bool) -> bool:
+        """Count one second; return True only on the tick that reaches the limit."""
+        if not lock_active:
+            self.reset()
+            return False
+        self._silent_ticks += 1
+        # "==" and not ">=", so the caller releases the lock once, not on every later tick.
+        return self._silent_ticks == self._limit
 
 
 class LiveTrayController:

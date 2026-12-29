@@ -154,6 +154,11 @@ class TrayApp(QObject):
         if name == "more_time" or name == "wrong_block":
             self.open_request(name)
 
+    @property
+    def lock_active(self) -> bool:
+        """True while the OGK lock screen is holding the child's session."""
+        return self.lock_window.presenter.active
+
     def open_request(self, kind: RequestKind, subject: str = "") -> None:
         """Open RequestDialog for the child; requests leave the tray only via child_request_submitted."""
         self.request_dialog.open_request(kind, subject)

@@ -48,6 +48,7 @@ class WindowsNamedPipeTransport:
         stop_event: threading.Event | None = None,
         trusted_owner_sids: frozenset[str] = TRUSTED_PIPE_OWNER_SIDS,
         poll_interval_sec: float = POLL_INTERVAL_SEC,
+        disconnect_event: threading.Event | None = None,
     ) -> None:
         if sys.platform != "win32":
             raise OSError("WindowsNamedPipeTransport is only supported on Windows")
@@ -60,6 +61,7 @@ class WindowsNamedPipeTransport:
         self._win32pipe = win32pipe
         self._pywintypes = pywintypes
         self._stop = stop_event
+        self._disconnect = disconnect_event
         self._poll_interval = poll_interval_sec
         sqos = getattr(win32file, "SECURITY_SQOS_PRESENT", 0x00100000) | getattr(
             win32file, "SECURITY_IDENTIFICATION", 0x00010000
@@ -107,6 +109,9 @@ class WindowsNamedPipeTransport:
         while True:
             if self._handle is None or (self._stop is not None and self._stop.is_set()):
                 raise EOFError("pipe closed")
+            # Checked on every poll, so a hung service cannot keep the reader waiting here.
+            if self._disconnect is not None and self._disconnect.is_set():
+                raise EOFError("disconnect requested")
             try:
                 _data, avail, _left = self._win32pipe.PeekNamedPipe(handle, 0)
             except self._pywintypes.error as exc:
@@ -190,8 +195,10 @@ class NamedPipeBridge:
         self._factory: Callable[[], PipeTransport] = (
             transport_factory
             if transport_factory is not None
-            else (lambda: WindowsNamedPipeTransport(stop_event=self._stop))
+            else (lambda: WindowsNamedPipeTransport(stop_event=self._stop, disconnect_event=self._session_end))
         )
+        # One event per session (replaced in connect), so an old request cannot end a newer session.
+        self._session_end = threading.Event()
         self._session_id = current_session_id() if session_id is None else session_id
         self._tray_version = tray_version
         self._sleep_fn = sleep_fn
@@ -207,6 +214,7 @@ class NamedPipeBridge:
     def connect(self) -> None:
         """Open a fresh transport and send the initial Hello frame."""
         self.close()
+        self._session_end = threading.Event()
         transport = self._factory()
         with self._write_lock:
             self._transport = transport
@@ -242,6 +250,17 @@ class NamedPipeBridge:
         if transport is not None:
             transport.close()
 
+    def request_disconnect(self) -> None:
+        """Ask the reader thread to end the current session; does nothing when none is open.
+
+        Only a flag is set. Closing the handle here could pull it away while the reader
+        uses it, and taking the write lock could freeze the UI behind a blocked write.
+        """
+        # Read the event before the check: if a new session starts in between, we set the old one.
+        session_end = self._session_end
+        if self._transport is not None:
+            session_end.set()
+
     def stop(self) -> None:
         """Signal run_loop() to exit and close the active transport."""
         self._stop.set()
@@ -260,12 +279,15 @@ class NamedPipeBridge:
         on_message: Callable[[ipc.ServiceToTray], None],
         on_valid_frame: Callable[[], None],
     ) -> None:
-        while not self._stop.is_set():
+        session_end = self._session_end
+        while not self._stop.is_set() and not session_end.is_set():
             try:
                 msg = self.recv_one()
             except ValidationError as exc:
                 log.warning("bridge.frame_skipped", error_type=type(exc).__name__)
                 continue
+            if session_end.is_set():  # requested while this frame was being read
+                return
             on_valid_frame()
             try:
                 on_message(msg)

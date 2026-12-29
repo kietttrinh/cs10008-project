@@ -83,7 +83,7 @@ Máy chủ và service vẫn tiếp tục chạy dù ai đang đăng nhập. Nh�
 |---|---|
 | Ghép nối bằng mã (mục 5) | T-109 |
 | "Xin thêm giờ" ("Ask for more time", mục 6.3) | T-100 (phía service) **và** T-049 (hộp thoại phía trẻ gửi số phút và lý do) |
-| Màn hình khóa riêng của OGK thay cho màn hình khóa Windows (mục 6.2) | T-080 và bản sửa đóng gói T-060 |
+| Màn hình khóa toàn màn hình mặc định của OGK và chế độ dự phòng Windows (mục 6.2) | T-080, T-119 và bản sửa đóng gói T-060 |
 | "Bố mẹ đã thay đổi gì" ("What my parents changed", mục 6.7) | T-098, T-077 và T-075 (lệnh khóa, mở khóa, cộng phút) |
 | Trang web phụ huynh dùng dữ liệu thật (mục 6.10) | T-104 |
 | Trang `"Hồ sơ trẻ"` (mục 6.10) | T-095 (phần giao diện) |
@@ -290,7 +290,9 @@ Get-Item dist\OGK-Setup.exe, dist\ogk-service\ogk-service.exe, dist\ogk-tray\ogk
 
 Các mục từ 6.1 đến 6.8 đi theo đúng kịch bản demo trong `docs/en/06_TEST_PLAN.md` §6. Nên chạy thử một lần với đồng hồ bấm giờ trước buổi bảo vệ. Suốt phần này bạn đang đăng nhập ở phiên `kid`, còn cửa sổ `[parent]` mở cạnh các chương trình của trẻ. Mọi phần trình diễn phía trẻ đều yêu cầu biểu tượng OGK hiển thị trên khay hệ thống: **không có biểu tượng khay thì không thực thi luật**, đúng theo thiết kế minh bạch (NT1).
 
-> **Đừng tự khóa mình ngoài máy.** Phiên `kid` một khi đã bị khóa sẽ không thể mở lại bằng cách gõ mật khẩu Windows: hệ thống sẽ khóa lại ngay lập tức, mà nút "Switch user" cũng đang bị ẩn. Do đó mọi bước có hành động khóa đều phải chạy sẵn lệnh hẹn giờ mở lại *trước khi* khóa, đúng như mẫu bên dưới. Lối thoát khẩn cấp nếu lỡ bị kẹt: khởi động lại (Restart) máy ngay từ màn hình khóa, đăng nhập bằng tài khoản phụ huynh rồi chạy `ogk console send PC An unlock` (lệnh này có tác dụng cả khi trẻ không ngồi máy), sau đó chạy `ogk console quota An 300 300`.
+> **Kiểm tra `lock_mode` trước khi demo (nếu máy đã ghép nối trước T-119).** Máy mới ghép nối từ bản build có T-119 sẽ tự ghi `lock_mode = "overlay"`. Tuy nhiên, máy đã ghép nối từ trước vẫn giữ `lock_mode = "windows"` trong `C:\ProgramData\OGK\config.toml` vì bản cập nhật không tự đổi lựa chọn cũ. Kiểm tra trong cửa sổ `[parent]` bằng `Select-String 'lock_mode' C:\ProgramData\OGK\config.toml`: nếu thấy `"windows"`, hãy chạy đoạn lệnh ở mục 6.2 với dòng đầu là `$line = 'lock_mode = "overlay"'` để chuyển sang màn hình khóa mặc định của OGK.
+
+> **Chuẩn bị sẵn lệnh mở khóa trước khi khóa.** Ở chế độ mặc định (`overlay`), phiên Windows của `kid` vẫn đăng nhập nhưng màn hình khóa toàn màn hình của OGK sẽ che kín cửa sổ `[parent]` nằm trong cùng phiên đó; còn ở chế độ dự phòng `windows`, gõ mật khẩu Windows vào cũng bị khóa lại ngay lập tức trong khi nút "Switch user" đang bị ẩn. Do đó mọi bước có hành động khóa đều phải chạy sẵn lệnh hẹn giờ mở lại *trước khi* khóa, đúng như mẫu bên dưới. Lối thoát khẩn cấp nếu lỡ bị kẹt: nhấn `Ctrl+Alt+Del` (hoạt động ở mọi chế độ) để khởi động lại (Restart) máy, đăng nhập bằng tài khoản phụ huynh rồi chạy `ogk console send PC An unlock` (lệnh này có tác dụng cả khi trẻ không ngồi máy), sau đó chạy `ogk console quota An 300 300`.
 
 > **Thời gian đã dùng được cộng dồn trong ngày.** Hạn mức (quota) tính cho cả ngày, bao gồm cả thời gian bạn đã tập dượt trước đó. Trước mỗi bước cần đặt hạn mức nhỏ, hãy xem `used_sec` trong `agent status` và đặt hạn mức bằng *số phút đã dùng + 3*.
 
@@ -310,7 +312,7 @@ Start-Sleep 330; ogk console quota An 300 300
 
 Thao tác trên máy (di chuyển chuột để máy không rơi vào trạng thái nghỉ) và bấm đồng hồ theo dõi.
 
-**Phải thấy:** Lệnh `quota` trả về `"changed": true` và số phiên bản policy tăng lên. Hai thông báo mốc 10 phút và 5 phút (`"Còn 10 phút nữa là hết giờ hôm nay."` và `"Còn 5 phút nữa là hết giờ hôm nay."`) hiện ra cùng lúc ngay lập tức vì thời gian còn lại đã ít hơn cả hai mốc này. Khoảng 2 phút sau hiện thông báo mốc 1 phút. Tiếp theo là thẻ đếm ngược 60 giây lưu bài (`"Lưu bài nhé!"`, `"Máy sẽ khóa sau {count} giây."`), rồi màn hình bị khóa. Ghi lại thời điểm khóa: phải khớp với thời điểm hết hạn mức cộng 60 giây, sai số trong khoảng ± 5 giây. Sau khi hết 330 giây chờ, hạn mức tự tăng lại thành 300 phút và bạn có thể đăng nhập lại vào `kid`.
+**Phải thấy:** Lệnh `quota` trả về `"changed": true` và số phiên bản policy tăng lên. Hai thông báo mốc 10 phút và 5 phút (`"Còn 10 phút nữa là hết giờ hôm nay."` và `"Còn 5 phút nữa là hết giờ hôm nay."`) hiện ra cùng lúc ngay lập tức vì thời gian còn lại đã ít hơn cả hai mốc này. Khoảng 2 phút sau hiện thông báo mốc 1 phút. Tiếp theo là thẻ đếm ngược 60 giây lưu bài (`"Lưu bài nhé!"`, `"Máy sẽ khóa sau {count} giây."`), rồi màn hình khóa toàn màn hình của OGK hiện lên (hiển thị lý do, người đặt luật, nút "Xin thêm giờ" và các số khẩn cấp). Ghi lại thời điểm khóa: phải khớp với thời điểm hết hạn mức cộng 60 giây, sai số trong khoảng ± 5 giây. Sau khi hết 330 giây chờ, hạn mức tự tăng lại thành 300 phút và màn hình khóa của OGK tự đóng mà không cần nhập mật khẩu Windows vì phiên `kid` vẫn đang đăng nhập (nếu đang dùng chế độ dự phòng `windows`, bạn đăng nhập lại vào `kid`).
 
 Nếu muốn quan sát từng mốc cảnh báo hiện riêng rẽ, hãy đặt hạn mức bằng *số phút đã dùng + 12* phút.
 
@@ -336,17 +338,25 @@ Nếu muốn quan sát từng mốc cảnh báo hiện riêng rẽ, hãy đặt 
 ogk console quota An 300 300 close-now; Start-Sleep 30; ogk console quota An 300 300
 ```
 
-**Phải thấy:** Máy khóa trong vòng 5 giây kể từ khi policy mới tới máy (dòng A02); nếu vừa đổi luật chưa quá 15 giây trước đó thì phải chờ thêm phần còn lại của 15 giây (mục 6.1). Khi bước vào khung giờ đóng trên lịch mới, máy khóa ngay mà không có 60 giây lưu bài vì đây là giờ nghỉ đã định sẵn, không phải vừa dùng cạn hạn mức.
+**Phải thấy:** Màn hình khóa toàn màn hình của OGK hiện lên trong vòng 5 giây kể từ khi policy mới tới máy (dòng A02); nếu vừa đổi luật chưa quá 15 giây trước đó thì phải chờ thêm phần còn lại của 15 giây (mục 6.1). Khi bước vào khung giờ đóng trên lịch mới, máy khóa ngay mà không có 60 giây lưu bài vì đây là giờ nghỉ đã định sẵn, không phải vừa dùng cạn hạn mức. Sau 30 giây, khi khung giờ mở lại, màn hình khóa tự đóng mà không cần nhập mật khẩu Windows.
 
-**Bên trong và lựa chọn màn hình khóa:** Mặc định OGK dùng chính màn hình khóa của Windows (`lock_mode = "windows"`). Chỉ khi bản build có **T-080**, OGK mới có màn hình khóa riêng (`overlay`) hiển thị thêm các số điện thoại khẩn cấp (`111`, `113`, `114`, `115`) và các trang hỗ trợ thiết yếu (NT6). Nếu bản build không có T-080 thì tuyệt đối giữ nguyên cấu hình mặc định, nếu đổi sang `overlay` máy sẽ không khóa được. Khi đã có T-080, chuyển sang màn hình khóa riêng bằng lệnh:
+**Bên trong và chế độ dự phòng màn hình khóa Windows:** Mặc định OGK dùng màn hình khóa toàn màn hình riêng (`lock_mode = "overlay"`), hiển thị lý do khóa, người đặt luật, nút "Xin thêm giờ", các số điện thoại khẩn cấp (`111`, `113`, `114`, `115`) và các trang hỗ trợ thiết yếu (NT6). Vì phiên Windows của trẻ vẫn đang đăng nhập, màn hình khóa tự đóng khi lý do khóa không còn: hết hạn mức thì cộng giờ là mở, còn đang trong giờ nghỉ theo lịch thì phải dùng lệnh mở khóa hoặc chờ khung giờ mở lại. Nếu màn hình khóa OGK gặp trục trặc trên một máy, quản trị viên có thể chuyển thủ công sang màn hình khóa của Windows (`lock_mode = "windows"`, không hiển thị các thông tin trên; cả hai chế độ đều cần tray đang chạy). Chạy trong PowerShell quản trị trên máy trẻ:
 
 ```powershell
-$file = 'C:\ProgramData\OGK\config.toml'
-(Get-Content $file) -replace '^lock_mode = .*', 'lock_mode = "overlay"' | Set-Content -Encoding ascii $file
-Restart-Service OGKService
+$line = 'lock_mode = "windows"'
+& {
+  $ErrorActionPreference = 'Stop'          # stop at the first error, so a failed read never empties the file
+  $file = 'C:\ProgramData\OGK\config.toml'
+  $text = [IO.File]::ReadAllText($file)
+  $rule = '(?m)^[ \t]*"?lock_mode"?[ \t]*=[^\r\n]*'
+  if ($text -match $rule) { $text = $text -replace $rule, $line } else { $text = "$line`r`n$text" }
+  [IO.File]::WriteAllText($file, $text)    # UTF-8 without BOM, which the service requires
+  Select-String '^\s*"?lock_mode"?\s*=' $file  # must print exactly one line, with the new value
+  Restart-Service OGKService
+}
 ```
 
-**Lưu ý:** Dòng `lock_mode = ...` đã tồn tại sẵn trong `config.toml` sau khi ghép nối nên lệnh trên sẽ thay thế trực tiếp dòng đó. Nếu tự thêm một dòng `lock_mode` thứ hai, tệp TOML sẽ sai cú pháp và service không khởi động được.
+Để quay lại màn hình khóa mặc định của OGK (hoặc chuyển một máy đã ghép nối trước T-119 từ `windows` sang `overlay`), thay dòng đầu tiên thành `$line = 'lock_mode = "overlay"'` rồi chạy lại đúng đoạn lệnh trên. Tài khoản Standard của trẻ không sửa được tệp `config.toml`.
 
 ### 6.3 Trẻ xin thêm giờ, phụ huynh phản hồi (NT3)
 
@@ -355,7 +365,7 @@ Restart-Service OGKService
 **Mục đích:** Chứng minh cơ chế trao đổi minh bạch hai chiều giữa trẻ và phụ huynh, kể cả khi trẻ rời máy trước lúc phụ huynh duyệt.
 
 **Làm:**
-1. `[kid]` Nhấp vào biểu tượng khay OGK, chọn `"Xin thêm giờ"` ("Ask for more time"), chọn 30 phút và một lý do, rồi bấm gửi. Hãy gửi khi vẫn còn thời gian sử dụng: khi đã vào màn hình khóa thì chỉ còn nút xin thêm giờ trên thẻ đếm ngược hoặc màn hình khóa overlay.
+1. `[kid]` Nhấp vào biểu tượng khay OGK, chọn `"Xin thêm giờ"` ("Ask for more time"), chọn 30 phút và một lý do, rồi bấm gửi. Trong buổi demo một máy này, hãy gửi khi vẫn còn thời gian sử dụng để cửa sổ `[parent]` không bị màn hình khóa của OGK che khuất. Ở tình huống dùng thật với màn hình khóa mặc định của OGK, trẻ vẫn bấm được nút `"Xin thêm giờ"` ngay trên màn hình khóa và nếu máy khóa vì hết hạn mức thì màn hình khóa sẽ tự đóng khi phụ huynh duyệt, không cần nhập mật khẩu Windows (chỉ ở chế độ dự phòng `windows` mới không có nút này trên màn hình khóa).
 2. `[parent]` Chạy `ogk console requests An` để lấy mã `id` của yêu cầu đang chờ. Sau đó chạy `ogk console decide An <id> approved` với đúng `id` vừa xem.
 3. `[kid]` Quan sát khay hệ thống.
 
