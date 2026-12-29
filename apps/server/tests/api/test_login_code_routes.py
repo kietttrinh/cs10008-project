@@ -38,7 +38,7 @@ RIGHT_PW = "correct horse battery staple"  # test-only
 SECRET = pyotp.random_base32(32)
 CHEAP = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
 MFA_SET = re.compile(r"__Host-ogk_mfa=([\w-]{43}); Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=300")
-SID_SET = re.compile(r"ogk_sid=([\w-]{43}); Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200")
+SID_SET = re.compile(r"__Host-ogk_sid=([\w-]{43}); Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200")
 
 
 @pytest.fixture(autouse=True)
@@ -90,16 +90,19 @@ def _problem(response: httpx.Response, status: int, code: str) -> None:
 async def test_f5_two_step_login_end_to_end(call: Call, app: FastAPI, clock: FixedClock) -> None:
     ticket = await _password_step(call, app)
     _problem(
-        await call("GET", "/api/v1/auth/session", headers={"Cookie": f"ogk_sid={ticket}"}), 401, "not_authenticated"
+        await call("GET", "/api/v1/auth/session", headers={"Cookie": f"__Host-ogk_sid={ticket}"}),
+        401,
+        "not_authenticated",
     )
     with capture_logs() as logs:
         response = await _code_step(call, app, ticket, _code(clock))
     assert (response.status_code, response.json()) == (200, {})
-    sid, pre, mfa = response.headers.get_list("set-cookie")
+    sid, pre, old, mfa = response.headers.get_list("set-cookie")
     match = SID_SET.fullmatch(sid)
     assert match and match.group(1) != ticket
+    assert old.startswith("ogk_sid=;")
     assert pre.startswith("__Host-ogk_pre=;") and mfa.startswith("__Host-ogk_mfa=;")
-    session = await call("GET", "/api/v1/auth/session", headers={"Cookie": f"ogk_sid={match.group(1)}"})
+    session = await call("GET", "/api/v1/auth/session", headers={"Cookie": f"__Host-ogk_sid={match.group(1)}"})
     assert session.status_code == 200
     assert _code(clock) not in str(logs) and ticket not in str(logs)
     _problem(await _code_step(call, app, ticket, _code(clock)), 401, "mfa_session_expired")
@@ -130,8 +133,8 @@ async def test_f5_login_with_junk_mfa_cookie_is_rate_limited(
     [
         ("/login", "", 0),
         ("/login", "__Host-ogk_mfa=junk", 1),
-        ("/login", "ogk_sid=junk", 1),
-        ("/login", "ogk_sid=junk; __Host-ogk_mfa=junk", 1),
+        ("/login", "__Host-ogk_sid=junk", 1),
+        ("/login", "__Host-ogk_sid=junk; __Host-ogk_mfa=junk", 1),
         ("/login?restart=1", "__Host-ogk_mfa=junk", 0),
     ],
 )
@@ -218,12 +221,12 @@ async def test_f5_login_page_keeps_next_during_the_code_step(call: Call, app: Fa
     target = "/children/11111111-1111-1111-1111-111111111111/week"
     ticket = await _password_step(call, app)
     waiting = await call(
-        "GET", f"/login?next={target}", headers={"Cookie": f"__Host-ogk_mfa={ticket}; ogk_sid={ticket}"}
+        "GET", f"/login?next={target}", headers={"Cookie": f"__Host-ogk_mfa={ticket}; __Host-ogk_sid={ticket}"}
     )
     assert waiting.status_code == 200
     assert 'action="/api/v1/auth/login/code"' in waiting.text and f'data-next-url="{target}"' in waiting.text
 
     match = SID_SET.fullmatch((await _code_step(call, app, ticket, _code(clock))).headers.get_list("set-cookie")[0])
     assert match
-    done = await call("GET", f"/login?next={target}", headers={"Cookie": f"ogk_sid={match.group(1)}"})
+    done = await call("GET", f"/login?next={target}", headers={"Cookie": f"__Host-ogk_sid={match.group(1)}"})
     assert (done.status_code, done.headers["location"]) == (303, target)

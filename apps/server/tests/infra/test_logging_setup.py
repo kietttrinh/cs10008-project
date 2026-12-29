@@ -32,7 +32,7 @@ def test_processor_keeps_only_allowlisted_keys() -> None:
         "parent_id": "0192f0c4-0000-7000-8000-000000000001",
         "email": "lan@ogk.example",
         "password": "hunter2-hunter2",  # pragma: allowlist secret
-        "cookie": "ogk_sid=abc",
+        "cookie": "__Host-ogk_sid=abc",
         "token": "eyJ...",
         "subject": "game.example",
     }

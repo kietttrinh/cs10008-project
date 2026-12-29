@@ -40,7 +40,8 @@ PUBLIC_ORIGIN = "https://ogk.test"  # OGK_PUBLIC_ORIGIN of the test app (tests/a
 EMAIL = "lan@ogk.example"
 RIGHT_PW = "correct horse battery staple"  # test-only
 WRONG_PW = "not the right one"  # test-only
-SID_COOKIE = re.compile(r"^ogk_sid=([A-Za-z0-9_-]{43}); Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200$")
+SID_COOKIE = re.compile(r"^__Host-ogk_sid=([A-Za-z0-9_-]{43}); Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200$")
+OLD_EXPIRED = "ogk_sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"  # the name before T-124
 PRE_COOKIE = re.compile(r"^__Host-ogk_pre=([A-Za-z0-9_-]+); Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=3600$")
 CHEAP = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)  # the real parameters are slow
 
@@ -108,7 +109,7 @@ def _sid(response: httpx.Response) -> str:
 
 
 def _sets_session(response: httpx.Response) -> bool:
-    return any(c.startswith("ogk_sid=") for c in response.headers.get_list("set-cookie"))
+    return any(c.startswith("__Host-ogk_sid=") for c in response.headers.get_list("set-cookie"))
 
 
 def _assert_problem(response: httpx.Response, status: int, code: str) -> None:
@@ -152,6 +153,7 @@ async def test_f5_login_succeeds_with_a_session_cookie(
     sid = _sid(response)
     cleared = "__Host-ogk_pre=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0"
     assert cleared in response.headers.get_list("set-cookie")
+    assert OLD_EXPIRED in response.headers.get_list("set-cookie")
     (row,) = await _sessions(db)
     assert row.id_hash == hashlib.sha256(sid.encode()).hexdigest()  # only the hash is stored
     assert row.expires_at == clock.wall() + timedelta(hours=12)
@@ -164,13 +166,13 @@ async def test_f5_email_is_normalised_before_lookup(call: Call, account: Parent)
 
 async def test_f5_login_issues_a_new_session_id(call: Call, account: Parent) -> None:
     """Session fixation: a cookie the browser already had is never adopted."""
-    response = await _login(call, extra_cookie="; ogk_sid=attacker-chosen-id")
+    response = await _login(call, extra_cookie="; __Host-ogk_sid=attacker-chosen-id")
     assert _sid(response) != "attacker-chosen-id"
 
 
 async def test_f5_session_endpoint_gives_name_locale_and_csrf_token(call: Call, account: Parent, db: Database) -> None:
     sid = _sid(await _login(call))
-    response = await call("GET", "/api/v1/auth/session", headers={"Cookie": f"ogk_sid={sid}"}, peer=PARENT_IP)
+    response = await call("GET", "/api/v1/auth/session", headers={"Cookie": f"__Host-ogk_sid={sid}"}, peer=PARENT_IP)
     assert response.status_code == 200, response.text
     (row,) = await _sessions(db)
     assert response.json() == {"account_name": "Mẹ Lan", "locale": "vi", "csrf_token": row.csrf_secret}
@@ -182,7 +184,7 @@ async def test_f5_session_decrypts_account_name(call: Call, account: Parent, db:
         stored = await session.scalar(select(Parent.account_name_enc).where(Parent.id == account.id))
     assert stored is not None and "Mẹ" not in stored
     sid = _sid(await _login(call))
-    response = await call("GET", "/api/v1/auth/session", headers={"Cookie": f"ogk_sid={sid}"}, peer=PARENT_IP)
+    response = await call("GET", "/api/v1/auth/session", headers={"Cookie": f"__Host-ogk_sid={sid}"}, peer=PARENT_IP)
     assert response.json()["account_name"] == "Mẹ Lan"
 
 
@@ -194,11 +196,21 @@ async def test_f5_tampered_field_is_500_not_fallback(call: Call, account: Parent
         await session.execute(update(Parent).where(Parent.id == account.id).values(account_name_enc=foreign))
     sid = _sid(await _login(call))
     with capture_logs() as logs:
-        response = await call("GET", "/api/v1/auth/session", headers={"Cookie": f"ogk_sid={sid}"}, peer=PARENT_IP)
+        response = await call(
+            "GET", "/api/v1/auth/session", headers={"Cookie": f"__Host-ogk_sid={sid}"}, peer=PARENT_IP
+        )
     _assert_problem(response, 500, "internal_error")
     assert set(response.json()) == {"type", "title", "status", "code"}  # no stored text, no detail
     failed = [entry for entry in logs if entry["event"] == "field_decrypt_failed"]
     assert failed == [{"event": "field_decrypt_failed", "code": "parent:account_name_enc", "log_level": "error"}]
+
+
+async def test_f5_old_cookie_name_is_not_a_session(call: Call, account: Parent) -> None:
+    """A live session id under the name anyone could plant (T-124): API and page both treat it as signed out."""
+    old = {"Cookie": f"ogk_sid={_sid(await _login(call))}"}
+    _assert_problem(await call("GET", "/api/v1/auth/session", headers=old, peer=PARENT_IP), 401, "not_authenticated")
+    page = await call("GET", "/", headers={**old, "Accept": "text/html"}, peer=PARENT_IP)
+    assert (page.status_code, page.headers["location"].split("?")[0]) == (303, "/login")
 
 
 async def test_f5_session_endpoint_without_cookie_is_401(call: Call) -> None:
@@ -208,18 +220,21 @@ async def test_f5_session_endpoint_without_cookie_is_401(call: Call) -> None:
 async def test_f5_logout_kills_the_session_server_side(call: Call, account: Parent, db: Database) -> None:
     sid = _sid(await _login(call))
     (row,) = await _sessions(db)
-    headers = {"Cookie": f"ogk_sid={sid}", "Origin": PUBLIC_ORIGIN, "X-CSRF-Token": row.csrf_secret}
+    headers = {"Cookie": f"__Host-ogk_sid={sid}", "Origin": PUBLIC_ORIGIN, "X-CSRF-Token": row.csrf_secret}
     response = await call("POST", "/api/v1/auth/logout", headers=headers, peer=PARENT_IP)
     assert response.status_code == 204
-    assert response.headers["set-cookie"] == "ogk_sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"
+    assert response.headers.get_list("set-cookie") == [
+        "__Host-ogk_sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        OLD_EXPIRED,
+    ]
     assert await _sessions(db) == []
-    replay = await call("GET", "/api/v1/auth/session", headers={"Cookie": f"ogk_sid={sid}"}, peer=PARENT_IP)
+    replay = await call("GET", "/api/v1/auth/session", headers={"Cookie": f"__Host-ogk_sid={sid}"}, peer=PARENT_IP)
     _assert_problem(replay, 401, "not_authenticated")
 
 
 async def test_f5_logout_needs_csrf(call: Call, account: Parent, db: Database) -> None:
     sid = _sid(await _login(call))
-    headers = {"Cookie": f"ogk_sid={sid}", "Origin": PUBLIC_ORIGIN}
+    headers = {"Cookie": f"__Host-ogk_sid={sid}", "Origin": PUBLIC_ORIGIN}
     _assert_problem(await call("POST", "/api/v1/auth/logout", headers=headers, peer=PARENT_IP), 403, "csrf_failed")
     assert len(await _sessions(db)) == 1
 

@@ -28,7 +28,13 @@ from ogk_server.application.password_rules import check_password_length
 from ogk_server.application.signup import ConfirmSignup, RequestSignup
 from ogk_server.auth.form_traps import MailFormTraps
 from ogk_server.auth.presession import PRE_COOKIE, SIGNUP_CONFIRM, SIGNUP_REQUEST, PreSessionCsrf
-from ogk_server.auth.sessions import CsrfFailed, SessionIdService, origin_matches, session_cookie
+from ogk_server.auth.sessions import (
+    CsrfFailed,
+    SessionIdService,
+    expire_old_session_cookie,
+    origin_matches,
+    session_cookie,
+)
 from ogk_server.infra.uow import SqlUnitOfWork
 
 log = structlog.get_logger(__name__)
@@ -135,5 +141,6 @@ async def confirm_signup(body: SignupConfirmIn, request: Request) -> JSONRespons
     response = JSONResponse({}, status_code=201, headers=NO_STORE)
     response.headers.append("set-cookie", session_cookie(result.sid))
     response.headers.append("set-cookie", PreSessionCsrf.clear_cookie())  # the form is spent
+    response.headers.append("set-cookie", expire_old_session_cookie())
     log.info("parent_registered")
     return response

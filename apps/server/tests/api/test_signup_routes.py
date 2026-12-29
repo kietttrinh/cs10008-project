@@ -55,7 +55,8 @@ PUBLIC_ORIGIN = "https://ogk.test"  # OGK_PUBLIC_ORIGIN of the test app (tests/a
 EMAIL = "lan@ogk.example"
 GOOD_PW = "a long enough secret"  # test-only
 CHEAP = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
-SID_COOKIE = re.compile(r"^ogk_sid=[A-Za-z0-9_-]{43}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200$")
+SID_COOKIE = re.compile(r"^__Host-ogk_sid=[A-Za-z0-9_-]{43}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200$")
+OLD_EXPIRED = "ogk_sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"  # the name before T-124
 LINK = re.compile(r"https://ogk\.test/complete-signup#t=([A-Za-z0-9_-]{43})")
 SMTP: dict[str, Any] = {
     "smtp_host": "127.0.0.1",
@@ -263,12 +264,13 @@ async def test_f5_confirm_creates_the_account_and_opens_a_session(
     cookies = response.headers.get_list("set-cookie")
     assert any(SID_COOKIE.fullmatch(c) for c in cookies), cookies
     assert any(c.startswith("__Host-ogk_pre=;") for c in cookies)
+    assert OLD_EXPIRED in cookies
     assert await _count(db, Parent) == 1
     assert await _count(db, ParentSession) == 1
     async with db.sessions() as session:
         actions = list(await session.scalars(select(AuditLog.action)))
     assert actions == ["parent.registered"]
-    sid = next(c for c in cookies if c.startswith("ogk_sid=")).split(";")[0]
+    sid = next(c for c in cookies if c.startswith("__Host-ogk_sid=")).split(";")[0]
     who = await call("GET", "/api/v1/auth/session", headers={"Cookie": sid}, peer=PARENT_IP)
     assert who.status_code == 200, who.text
 

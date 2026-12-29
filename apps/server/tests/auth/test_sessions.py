@@ -12,6 +12,7 @@ import pytest
 from ogk_server.auth.sessions import (
     clear_session_cookie,
     csrf_matches,
+    expire_old_session_cookie,
     hash_session_id,
     new_csrf_secret,
     new_session_id,
@@ -36,11 +37,16 @@ def test_session_ids_and_csrf_secrets_are_fresh_every_time() -> None:
 
 
 def test_session_cookie_is_exactly_as_03_3_4() -> None:
-    assert session_cookie("abc") == "ogk_sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200"
+    assert session_cookie("abc") == "__Host-ogk_sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200"
+
+
+def test_f5_the_old_cookie_name_is_expired() -> None:
+    """T-124: a browser drops it only if Path and Secure match how it was set."""
+    assert expire_old_session_cookie() == "ogk_sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"
 
 
 def test_logout_cookie_has_the_same_attributes_and_max_age_0() -> None:
-    assert clear_session_cookie() == "ogk_sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"
+    assert clear_session_cookie() == "__Host-ogk_sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"
 
 
 @pytest.mark.parametrize(("given", "ok"), [("s3cret", True), ("s3creT", False), ("", False), (None, False)])
