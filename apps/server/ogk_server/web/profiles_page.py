@@ -14,7 +14,7 @@ from collections import Counter, defaultdict
 
 from ogk_core.domain.clock import Clock
 
-from ogk_server.application.children import MAX_CHILDREN, accepted_birth_years
+from ogk_server.application.children import MAX_CHILDREN, accepted_birth_years, child_consent_max_birth_year
 from ogk_server.application.enroll import CONSENT_VERSION
 from ogk_server.application.policy_edit import DEFAULT_TZ
 from ogk_server.application.ports import Actor, FieldCipher, UnitOfWork
@@ -60,6 +60,7 @@ class GetChildProfiles:
                 for r in removals
             ],
             birth_years=list(accepted_birth_years(now.date())),
+            child_consent_max_birth_year=child_consent_max_birth_year(now.date()),
             child_limit=MAX_CHILDREN,
             consent_version=CONSENT_VERSION,
             tz=DEFAULT_TZ,

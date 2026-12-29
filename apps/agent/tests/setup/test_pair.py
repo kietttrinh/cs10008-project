@@ -608,7 +608,7 @@ async def _issue_code(db: Database, app: FastAPI, clock: FixedClock, parent: Act
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
         response = await client.post(
             "/api/v1/enroll-codes",
-            json={"child_id": str(child), "consent_version": CONSENT_VERSION},
+            json={"child_id": str(child), "consent_version": CONSENT_VERSION, "child_consent_confirmed": True},
             headers={"Cookie": f"{SESSION_COOKIE}={session_id}", "Origin": origin, "X-CSRF-Token": csrf},
         )
     assert response.status_code == 201

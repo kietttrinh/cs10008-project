@@ -1,6 +1,6 @@
 """``POST /api/v1/children`` over HTTP (F4.1, T-084; spec T-050 §2 "Create a child").
 
-Owner: SV-Server · Task: T-050
+Owner: SV-Server · Task: T-050, T-123
 """
 
 from __future__ import annotations
@@ -34,7 +34,9 @@ async def login(family: Family, open_session: OpenSession) -> ParentLogin:
 
 
 async def _create(call: Call, login: ParentLogin, body: dict[str, Any], **headers: Any) -> httpx.Response:
-    return await call("POST", PATH, json=body, headers=login.headers(**headers), peer=PARENT_IP)
+    """Sends the child's consent unless ``body`` says otherwise."""
+    sent = {"child_consent_confirmed": True, **body}
+    return await call("POST", PATH, json=sent, headers=login.headers(**headers), peer=PARENT_IP)
 
 
 async def _count(db: Database, model: type) -> int:
@@ -94,6 +96,21 @@ async def test_f4_1_create_child_bad_input_is_422(
     assert all(set(error) == {"loc", "type"} for error in response.json()["errors"])
     assert "Bi" not in response.text  # the input is never echoed
     assert await _count(db, Child) == 1
+
+
+async def test_f4_1_child_consent_is_checked_by_the_server(call: Call, login: ParentLogin, db: Database) -> None:
+    """T-123: missing and ``false`` give one clear code; only a real ``true`` counts; under 7 none is needed."""
+    child = {"display_name": "Bình", "birth_year": YEAR - 7}
+    missing = await call("POST", PATH, json=child, headers=login.headers(), peer=PARENT_IP)
+    _assert_problem(missing, 422, "child_consent_required")
+    _assert_problem(
+        await _create(call, login, {**child, "child_consent_confirmed": False}), 422, missing.json()["code"]
+    )
+    for odd in ("true", 1, None):
+        _assert_problem(await _create(call, login, {**child, "child_consent_confirmed": odd}), 422, "invalid_request")
+    assert await _count(db, Child) == 1 and await _count(db, AuditLog) == 0
+    young = {"display_name": "Bình", "birth_year": YEAR - 6}
+    assert (await call("POST", PATH, json=young, headers=login.headers(), peer=PARENT_IP)).status_code == 201
 
 
 async def test_f4_1_birth_year_out_of_range_names_the_field(call: Call, login: ParentLogin) -> None:

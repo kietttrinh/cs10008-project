@@ -81,7 +81,7 @@ async def test_f4_5_profiles_never_contain_a_secret(call: Call, family: Family, 
 
 
 async def _new_code(call: Call, login: ParentLogin, child_id: str, consent: str) -> str:
-    body = {"child_id": child_id, "consent_version": consent}
+    body = {"child_id": child_id, "consent_version": consent, "child_consent_confirmed": True}
     answer = await call("POST", "/api/v1/enroll-codes", json=body, headers=login.headers())
     assert answer.status_code == 201  # so the page carries the label the API accepts now
     return str(answer.json()["code"])
@@ -98,7 +98,7 @@ async def test_f4_1_open_removal_is_listed_until_done(
 ) -> None:
     """Add a child → code → pair → listed → remove → waiting for clean-up → the PC confirms → gone."""
     initial = await _profiles_html(call, login)
-    child = {"display_name": "Bình", "birth_year": _birth_years(initial)[-1]}
+    child = {"display_name": "Bình", "birth_year": _birth_years(initial)[-1], "child_consent_confirmed": True}
     created = await call("POST", "/api/v1/children", json=child, headers=login.headers())
     child_id = created.json()["child_id"]
     panel = await _profiles_html(call, login, "/children/list-panel")

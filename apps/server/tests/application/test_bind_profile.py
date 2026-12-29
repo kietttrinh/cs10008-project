@@ -56,7 +56,9 @@ async def minh(db: Database, family: Family, add_sibling: AddSibling) -> uuid.UU
 def issue(db: Database, clock: FixedClock) -> Issue:
     async def _issue(family: Family, child_id: uuid.UUID) -> str:
         use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
-        return (await use_case(Actor.parent(family.parent_id), child_id, CONSENT_VERSION, None)).code
+        return (
+            await use_case(Actor.parent(family.parent_id), child_id, CONSENT_VERSION, None, child_consent=True)
+        ).code
 
     return _issue
 
