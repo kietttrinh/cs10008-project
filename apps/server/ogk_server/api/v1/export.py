@@ -8,12 +8,13 @@ Owner: SV-Server · Task: T-125
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import structlog
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 from ogk_server.api.client_ip import client_ip
 from ogk_server.api.limits import export_slot, limited_before_the_body, parent_ip_rate_limit, release_export_slot
@@ -25,17 +26,25 @@ from ogk_server.infra.uow import get_read_uow, get_uow
 log = structlog.get_logger(__name__)
 router = APIRouter(route_class=limited_before_the_body(parent_ip_rate_limit))
 
+# A client that takes no data for this long is cut off, or it would keep the account's only slot (paused
+# download, lost network). It bounds each send, not the download: a slow client that still reads finishes.
+STALL_SEC = 120.0
+
 
 class _ExportResponse(StreamingResponse):
-    """Gives the account's export slot back when the download ends, is cut off, or never starts."""
+    """Gives the account's export slot back when the download ends, is cut off, stalls, or never starts."""
 
     def __init__(self, request: Request, parent_id: str, *args: object, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)  # type: ignore[arg-type]
         self._request, self._parent_id = request, parent_id
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def bounded(message: Message) -> None:
+            async with asyncio.timeout(STALL_SEC):
+                await send(message)
+
         try:
-            await super().__call__(scope, receive, send)
+            await super().__call__(scope, receive, bounded)
         finally:
             release_export_slot(self._request, self._parent_id)
 

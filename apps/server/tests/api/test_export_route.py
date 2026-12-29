@@ -14,15 +14,17 @@ from typing import TYPE_CHECKING
 
 import httpx
 import pytest
+from ogk_server.api.v1 import export as export_route
 from ogk_server.application.export_child import ExportChild
 from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog, Child, Command, DailyRollup, Device, UsageEvent
 from ogk_server.infra.uow import SqlUnitOfWork
 from sqlalchemy import delete, func, insert, select, text, update
+from starlette.requests import ClientDisconnect
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, MutableMapping
 
     from conftest import AddHistory, AddPolicy, AddSibling, Family, OpenSession, ParentLogin, Seed
     from fastapi import FastAPI
@@ -248,6 +250,36 @@ async def test_f3_4_export_cut_off_frees_the_slot(
             if not app.state.running_exports:
                 break
             await asyncio.sleep(0.05)
+    assert app.state.running_exports == set()
+
+
+async def test_f3_4_export_to_a_stalled_client_frees_the_slot(
+    app: FastAPI, family: Family, login: ParentLogin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client that stops reading (paused, lost network) is cut off instead of holding the slot for good."""
+    monkeypatch.setattr(export_route, "STALL_SEC", 0.2)
+    held: list[set[str]] = []
+
+    async def receive() -> dict[str, object]:
+        if held:
+            await asyncio.Event().wait()  # connected, says nothing
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: MutableMapping[str, object]) -> None:
+        if message["type"] == "http.response.body":
+            held.append(set(app.state.running_exports))
+            await asyncio.Event().wait()  # the socket buffers are full and never drain
+
+    path = _path(family.child_id)
+    headers = [(k.lower().encode(), v.encode()) for k, v in {"host": "test", **login.headers()}.items()]
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1", "method": "GET",
+        "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+        "headers": headers, "client": ("127.0.0.1", 50_000), "server": ("test", 80),
+    }  # fmt: skip
+    with pytest.raises(ClientDisconnect):  # Starlette treats the timeout like a closed connection
+        await asyncio.wait_for(app(scope, receive, send), timeout=10)
+    assert held == [{str(family.parent_id)}]
     assert app.state.running_exports == set()
 
 
