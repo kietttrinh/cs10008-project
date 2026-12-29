@@ -24,6 +24,7 @@ from ogk_core.domain.policy import Policy
 from ogk_core.domain.screen_time import MeterOutput, Phase, UsageMeter
 from ogk_core.domain.today_usage import TodayUsage, UsageRow
 from ogk_core.domain.usage_buckets import BucketContext, ClosedBucket, UsageBuckets
+from ogk_core.protocol.display_name import DisplayNameError, validate_display_name
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.screen_time_overrides import ParentOverrides
@@ -75,6 +76,21 @@ def _normal_rules() -> EffectiveRules:
 
 def _always_current() -> bool:
     return True
+
+
+def _lock_author(event: CommandReceived, policy: Policy) -> str:
+    """The parent who sent the lock (NT4); the policy's author when the command has no acceptable name.
+
+    It never raises: a bad name must not stop a parent's lock, and the refused text is not logged.
+
+    Owner: SV-Client · Task: T-122
+    """
+    if event.actor_display is not None:
+        try:
+            return validate_display_name(event.actor_display)
+        except DisplayNameError:
+            log.warning("lock_sender_name_refused")
+    return policy.set_by_display
 
 
 class ScreenTimeMeter(Module):
@@ -1025,7 +1041,7 @@ class ScreenTimeMeter(Module):
         if event.already_applied or self._policy is None or not self._is_for_this_child(event.child_id):
             return
         if event.kind == "lock":
-            await self._parent_lock_now(self._policy.set_by_display)
+            await self._parent_lock_now(_lock_author(event, self._policy))
         elif event.kind in ("add_minutes", "unlock"):
             await self._grant_time(event)
 
@@ -1041,7 +1057,7 @@ class ScreenTimeMeter(Module):
         if event.child_id is not None and self._refuses(event.child_id):
             return None
         if event.kind == "lock":
-            await self._parent_lock_now(self._policy.set_by_display)
+            await self._parent_lock_now(_lock_author(event, self._policy))
             return 0
         return await self._grant_time(event)
 

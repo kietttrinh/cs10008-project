@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
 from tray.desktop import FakeDesktopMonitor
@@ -163,3 +164,28 @@ def test_nt1_tray_presenter_and_live_controller_lock_screen_flow() -> None:
     ctrl.on_lock_shown(2)
     ctrl.on_lock_shown(0)  # invalid generation ignored
     assert bridge.sent == [ipc.LockScreenShown(generation=2)]
+
+
+def _parent_lock(set_by: str) -> ipc.ShowLockScreen:
+    decision = ipc.DecisionView(kind="schedule", subject="", category="", reason_code="parent_lock", set_by=set_by)
+    return ipc.ShowLockScreen(generation=1, decision=decision)
+
+
+@pytest.mark.parametrize(
+    ("locale", "set_by", "line"),
+    [
+        ("vi", "Bố", "Người khóa máy: Bố."),
+        ("en", "Dad", "Locked by: Dad."),
+        ("vi", "", "Người khóa máy: Bố mẹ của bạn."),
+        ("en", "  ", "Locked by: Your parent."),
+    ],
+)
+def test_nt4_parent_lock_says_who_locked_the_pc(locale: str, set_by: str, line: str) -> None:
+    """T-122: a parent who locks the PC set no rule, and an empty name still names a parent.
+
+    "Bố" is also the first word of the Vietnamese reason ("Bố mẹ đang tạm khóa máy ..."), which names nobody.
+    """
+    tr = Translator(locale=locale)
+    snap = LockScreenPresenter(tr).apply_show(_parent_lock(set_by))
+    assert snap is not None
+    assert snap.reason_body == f"{tr.t('reason.parent_lock')} {line}"

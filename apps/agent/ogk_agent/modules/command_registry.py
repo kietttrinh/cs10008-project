@@ -48,10 +48,13 @@ class Command(ABC):
         self.kind = kind
 
     @abstractmethod
-    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> int | None:
+    async def execute(
+        self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None, actor_display: str | None = None
+    ) -> int | None:
         """Execute a verified command and return minutes when there is a history item to record.
 
         A lock returns zero because it has no duration. None means there is no history item.
+        `actor_display` is the sending parent's signed name; only a command that shows it uses it.
 
         Owner: SV-Client · Task: T-075
         """
@@ -68,10 +71,14 @@ class BusCommand(Command):
         self._bus = bus
         self._bus_kind = kind
 
-    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> int | None:
+    async def execute(
+        self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None, actor_display: str | None = None
+    ) -> int | None:
         # An absent value stays absent: the meter reads a missing "minutes" as "use the default".
         params = args.model_dump(exclude_none=True)
-        await self._bus.publish(CommandReceived(cmd_id, self._bus_kind, params, child_id=child_id))
+        await self._bus.publish(
+            CommandReceived(cmd_id, self._bus_kind, params, child_id=child_id, actor_display=actor_display)
+        )
         return None
 
 
@@ -98,7 +105,9 @@ class ScopedLockCommand(BusCommand):
         self._apply = apply
         self._absent = absent  # `unlock` changes the saved state of a child who is away
 
-    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> int | None:
+    async def execute(
+        self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None, actor_display: str | None = None
+    ) -> int | None:
         if child_id is not None and self._active_child is not None and child_id != self._active_child():
             if self._absent is not None:
                 return await self._absent(child_id, args.minutes or _UNLOCK_MINUTES)
@@ -106,11 +115,11 @@ class ScopedLockCommand(BusCommand):
             return None
         if self._apply is not None:
             params = args.model_dump(exclude_none=True)
-            event = CommandReceived(cmd_id, self._bus_kind, params, child_id=child_id)
+            event = CommandReceived(cmd_id, self._bus_kind, params, child_id=child_id, actor_display=actor_display)
             minutes = await self._apply(event)
             await self._bus.publish(replace(event, already_applied=True))
             return minutes
-        await super().execute(cmd_id, args, child_id=child_id)
+        await super().execute(cmd_id, args, child_id=child_id, actor_display=actor_display)
         return None
 
 
@@ -129,8 +138,10 @@ class PurgeCommand(Command):
         self._clear_outbox = clear_outbox
         self._takes_child = len(signature(clear_outbox).parameters) >= 1
 
-    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
-        del cmd_id, args
+    async def execute(
+        self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None, actor_display: str | None = None
+    ) -> None:
+        del cmd_id, args, actor_display
         if self._takes_child:
             pending = cast(Callable[[str | None], Awaitable[None] | None], self._clear_outbox)(child_id)
         else:
@@ -150,8 +161,10 @@ class RequestDecidedCommand(Command):
         self._decide = decide
         self._belongs_to = belongs_to
 
-    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
-        del cmd_id
+    async def execute(
+        self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None, actor_display: str | None = None
+    ) -> None:
+        del cmd_id, actor_display
         assert args.request_id is not None and args.decision is not None  # Already validated.
         if self._belongs_to is not None and not self._belongs_to(args.request_id, child_id):
             raise CommandNotApplied("wrong_child")
@@ -168,8 +181,10 @@ class DeprovisionCommand(Command):
         super().__init__("deprovision")
         self._deprovision = deprovision
 
-    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
-        del cmd_id, args
+    async def execute(
+        self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None, actor_display: str | None = None
+    ) -> None:
+        del cmd_id, args, actor_display
         if child_id is None:
             raise CommandNotApplied("wrong_child")
         await self._deprovision(child_id)
@@ -185,7 +200,10 @@ class GrantMinutesCommand(Command):
         super().__init__("add_minutes")
         self._grant = grant
 
-    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> int:
+    async def execute(
+        self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None, actor_display: str | None = None
+    ) -> int:
+        del actor_display  # the history line gets the name from the signed command itself
         if child_id is None:
             raise CommandNotApplied("wrong_child")
         assert args.minutes is not None  # Already validated.
@@ -208,8 +226,16 @@ class CommandRegistry:
     def knows(self, kind: str) -> bool:
         return kind in self._commands
 
-    async def execute(self, cmd_id: str, kind: str, args: CommandArgs, *, child_id: str | None = None) -> int | None:
-        return await self._commands[kind].execute(cmd_id, args, child_id=child_id)
+    async def execute(
+        self,
+        cmd_id: str,
+        kind: str,
+        args: CommandArgs,
+        *,
+        child_id: str | None = None,
+        actor_display: str | None = None,
+    ) -> int | None:
+        return await self._commands[kind].execute(cmd_id, args, child_id=child_id, actor_display=actor_display)
 
 
 def bus_registry(bus: EventBus, *, clear_outbox: ClearData, direct: Iterable[Command] = ()) -> CommandRegistry:
