@@ -40,6 +40,15 @@ def _texts(locale: str) -> dict[str, str]:
     return {key: " ".join(text.values()) if isinstance(text, dict) else str(text) for key, text in raw.items()}
 
 
+# ---------- A: picker poll ----------
+def test_f4_2_picker_poll_stops_when_the_session_ends() -> None:
+    """Loading /login every 30 s would replace the nonce of a login form open in another window."""
+    script = _read("static", "child_picker.js")
+    assert 'redirect: "manual"' in script
+    assert re.search(r'resp\.type === "opaqueredirect"[^;]*\) stopped = true;', script)
+    assert "if (stopped" in script
+
+
 # ---------- D: phone schedule ----------
 def test_f1_2_schedule_has_day_buttons_and_cell_times() -> None:
     page = _read("templates", "_schedule_grid.html")
