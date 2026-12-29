@@ -29,7 +29,7 @@ def test_f6_4_fallback_never_crashes():
     assert tr.locale == "vi"
     tr.catalogs["en"].messages.pop("grace.done")
     tr.set_locale("en")
-    assert tr.t("grace.done") == "Con lưu bài xong rồi" and ("en", "grace.done") in tr.missing
+    assert tr.t("grace.done") == "Em lưu bài xong rồi" and ("en", "grace.done") in tr.missing
     assert tr.t("no.such.key") == "no.such.key"
 
 def test_f6_5_negotiation():
