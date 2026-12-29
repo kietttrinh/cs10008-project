@@ -880,15 +880,15 @@ Agent (phần trên máy: #143) gửi `GET /notices` trên kết nối HTTP/2 đ
 
 ### 10.13 Xóa tài khoản và tải dữ liệu của trẻ (T-125)
 
-**Tải dữ liệu** (`GET /children/{cid}/export`) là phản hồi lớn nhất của API. Đo trong test: 200 000 sự kiện cho hơn 20 MB JSON (từ khoảng 100 B mỗi sự kiện, trước khi nén), bộ nhớ server tăng thêm dưới 8 MB.
+**Tải dữ liệu** (`GET /children/{cid}/export`) là phản hồi lớn nhất của API. Mỗi sự kiện chiếm khoảng 150–160 B JSON trước khi nén (đo được 159 B khi `ts` có micro giây), nên 200 000 sự kiện là khoảng 30 MB. Trong test với 200 000 sự kiện, bộ nhớ Python dùng để tạo file luôn dưới 8 MB (không tính bộ đệm của socket).
 
-- **Không biết trước độ dài.** Server gửi khi còn đang đọc cơ sở dữ liệu, nên không có `Content-Length`: HTTP/1.1 giữa Uvicorn và Caddy dùng `Transfer-Encoding: chunked`, HTTP/2 giữa Caddy và trình duyệt dùng các frame DATA, frame cuối có `END_STREAM` `[2-49]`. Trình duyệt vì vậy không hiện được phần trăm.
+- **Không biết trước độ dài.** Server gửi khi còn đang đọc cơ sở dữ liệu, nên không có `Content-Length`: HTTP/1.1 giữa Uvicorn và Caddy dùng `Transfer-Encoding: chunked`; HTTP/2 giữa Caddy và trình duyệt dùng các frame DATA, frame cuối có `END_STREAM` `[2-49]`. Nếu trình duyệt dùng HTTP/3 (§3.5) thì cũng là frame DATA, nhưng điểm kết thúc là lúc stream QUIC đóng. Trình duyệt vì vậy không hiện được phần trăm.
 - **Biết file có đủ không.** Khóa cuối là `"complete": true`. Kết nối đứt giữa chừng thì JSON chưa đóng ngoặc, nên không đọc được: file thiếu không thể bị nhầm là đủ. Không tải tiếp được từ giữa (`Range`); phải tải lại từ đầu.
-- **Máy khách chậm.** Khi cửa sổ nhận đầy (flow control của TCP, và của từng stream trong HTTP/2), server ngừng đọc trang kế tiếp thay vì dồn dữ liệu vào RAM. Mỗi trang 1 000 dòng là một transaction đọc ngắn, nên một lượt tải chậm không giữ snapshot của SQLite và không chặn heartbeat hay upload.
-- **Thời gian (tính, không đo).** 20 MB chưa nén qua đường 10 Mbps mất ≈ 16 s, khi đó băng thông quyết định chứ không phải RTT. JSON lặp lại tên khóa nên nén tốt nếu Caddy bật `encode`.
+- **Máy khách chậm.** Flow control đi qua hai chặng: cửa sổ nhận của trình duyệt đầy (TCP, và HTTP/2 theo stream và theo kết nối) thì Caddy ngừng đọc, cửa sổ TCP trên loopback đầy theo, và server ngừng đọc trang kế tiếp `[3-93]`…`[3-98]`. Việc này chỉ xảy ra khi các bộ đệm socket đã đầy: đo trực tiếp với Uvicorn, server dừng sau khoảng 2–3 MB, nên file nhỏ hơn mức đó được đọc hết ngay. Mỗi trang 1 000 dòng là một transaction đọc ngắn, nên một lượt tải chậm không giữ snapshot của SQLite và không chặn heartbeat hay upload. Máy khách không nhận thêm dữ liệu trong 120 s thì bị ngắt, để trả lại lượt tải.
+- **Thời gian.** 200 000 sự kiện (≈ 32 MB) không nén qua đường 10 Mbps mất ≈ 27 s (tính), khi đó băng thông quyết định. Caddyfile của nhóm bật `encode zstd gzip`: JSON lặp lại tên khóa nên gzip còn khoảng 1/11 (đo trên dữ liệu giả), ≈ 2,3 s trên cùng đường truyền (tính). Khi đó server mới là chỗ chậm: tạo file được ≈ 4,6 MB/s (đo trên loopback, máy đang bận), tức ≈ 7 s cho 32 MB. Cả hai trường hợp, RTT không đáng kể.
 - **Giới hạn:** 5 lượt mỗi giờ và 1 lượt cùng lúc cho mỗi tài khoản; lượt thứ hai cùng lúc nhận 429 kèm `Retry-After: 60`.
 
-**Xóa tài khoản** (`POST /auth/delete-account`) gửi body khoảng 100 B và nhận 202 không body, 1 RTT cộng thời gian kiểm mật khẩu Argon2id. Server trả lời ngay khi tài khoản đã đóng; việc xóa dữ liệu chạy sau đó, nên thời gian chờ không phụ thuộc vào số sự kiện. 202 nghĩa là "đã nhận, chưa xong" `[2-26]`…`[2-30]`. Mỗi cặp (trẻ, máy) có một lệnh `deprovision` có chữ ký: qua WebSocket nếu máy đang kết nối, nếu không thì ở heartbeat kế tiếp, tới 30 ngày. Mất phản hồi 202 rồi gửi lại thì nhận 401, vì phiên đã bị xóa: trang nên hiểu 401 sau một lần gửi quá hạn là tài khoản có thể đã được xóa.
+**Xóa tài khoản** (`POST /auth/delete-account`) gửi body khoảng 40–60 B (đo 43 B, thêm mã TOTP là 59 B) và nhận 202 không body, 1 RTT cộng thời gian kiểm mật khẩu Argon2id. Server trả lời ngay khi tài khoản đã đóng; việc xóa dữ liệu chạy sau đó, nên thời gian chờ không phụ thuộc vào số sự kiện. 202 nghĩa là "đã nhận, chưa xong" `[2-26]`…`[2-30]`. Mỗi cặp (trẻ, máy) có một lệnh `deprovision` có chữ ký: qua WebSocket nếu máy đang kết nối, nếu không thì ở heartbeat kế tiếp, tới 30 ngày. Mất phản hồi 202 rồi gửi lại thì nhận 401, vì phiên đã bị xóa: trang nên hiểu 401 sau một lần gửi quá hạn là tài khoản có thể đã được xóa.
 
 ## 11. Bài lab Wireshark
 
@@ -949,7 +949,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F3.2 Báo cáo phụ huynh | 7 + 4 | Hai GET HTTP/2, JSON, `no-store`, IW10; tổng hợp phía server (không qua mạng) | `[2-25]`, `[2-42]`…`[2-52]`, `[3-119]`…`[3-122]`, `[1-47]`…`[1-49]` |
 | NT3 Yêu cầu của trẻ | 7 + 4 | `POST` idempotent theo `eid` (201/200), polling có ETag, đẩy WS có chữ ký với heartbeat dự phòng, vòng quét hết hạn | `[2-25]`, `[2-48]`, `[2-49]`, `[3-86]`, `[3-104]`, `[4-64]`…`[4-68]` |
 | F5 Mail đăng ký / đặt lại mật khẩu | 7 + 4 | SMTP submission + STARTTLS (đẩy, server là client), mỗi mail một phiên, gửi lại có jitter; trả 202 trước khi có mail; 503 `server_busy` | `[2-58]`…`[2-67]`, `[2-56]`, `[2-26]`…`[2-30]`, `[3-86]`, `[3-104]`, `[3-106]` |
-| F3.4 Xóa tài khoản / tải dữ liệu của trẻ | 7 + 4 | `POST` trả 202 rồi mới xóa; file JSON lớn gửi theo luồng, không `Content-Length` (chunked, frame DATA), flow control khi máy khách chậm | `[2-26]`…`[2-30]`, `[2-49]` |
+| F3.4 Xóa tài khoản / tải dữ liệu của trẻ | 7 + 4 | `POST` trả 202 rồi mới xóa; file JSON lớn gửi theo luồng, không `Content-Length` (chunked, frame DATA), flow control khi máy khách chậm | `[2-26]`…`[2-30]`, `[2-49]`, `[3-93]`…`[3-98]` |
 | Mạng lab | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
 | Wi-Fi | 2 + 1 | CSMA/CA, association | `[7-59]`…`[7-74]`, `[7-100]` |
 | Quản lý | 7 | heartbeat/metrics ~ SNMP | `[5-107]`…`[5-109]` |
