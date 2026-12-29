@@ -85,6 +85,7 @@ async def close_account(
     email_hash = await u.parents.get_email_hash(parent_id, system)
     if email_hash is not None:
         await u.signup_requests.delete_live_for_email(email_hash, now)
+        await u.signup_requests.forget_email(email_hash)  # an expired link still holds the address
     detached = []
     for device_id, child_id in await u.profiles.bindings_of_parent(parent_id, system):
         await u.profiles.unbind(device_id, child_id, system)

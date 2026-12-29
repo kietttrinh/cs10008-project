@@ -437,6 +437,10 @@ class SqlSignupRequestRepo:
         stmt = delete(SignupRequest).where(SignupRequest.email_hash == email_hash, self._live(now))
         return await _rows_changed(self._s, stmt)
 
+    async def forget_email(self, email_hash: str) -> int:
+        stmt = update(SignupRequest).where(SignupRequest.email_hash == email_hash, SignupRequest.email_enc.is_not(None))
+        return await _rows_changed(self._s, stmt.values(email_enc=None))
+
     async def delete_created_before(self, cutoff: datetime) -> int:
         return await _rows_changed(self._s, delete(SignupRequest).where(SignupRequest.created_at < cutoff))
 

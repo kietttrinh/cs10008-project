@@ -213,7 +213,8 @@ async def test_f5_delete_account_phase_one_deletes_live_mail_links(db: Database,
     assert [r for r in resets if r.parent_id == family.parent_id] == []
     assert len([r for r in resets if r.parent_id == other.parent_id]) == 2
     assert [r.expires_at for r in signups if r.email_hash == mine] == [clock.wall()]
-    assert len([r for r in signups if r.email_hash != mine]) == 2
+    assert [r.email_enc for r in signups if r.email_hash == mine] == [None]  # an expired link forgets the address
+    assert [r.email_enc for r in signups if r.email_hash != mine] == ["x", "x"]
 
 
 async def test_f5_delete_account_again_goes_on_with_a_stopped_erasure(

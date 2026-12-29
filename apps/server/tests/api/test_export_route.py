@@ -249,3 +249,28 @@ async def test_f3_4_export_cut_off_frees_the_slot(
                 break
             await asyncio.sleep(0.05)
     assert app.state.running_exports == set()
+
+
+@pytest.mark.parametrize(("broken", "left"), [(1, 250), (100, None)])
+async def test_f3_4_export_audit_goes_on_after_an_unreadable_row(
+    app: FastAPI, db: Database, family: Family, broken: int, left: int | None
+) -> None:
+    """A damaged row shortens its page; the older rows still follow and the file does not claim to be whole."""
+    actor = Actor.parent(family.parent_id)
+    async with SqlUnitOfWork(db.sessions, app.state.clock) as u:
+        for n in range(250):
+            await u.audit.append(actor, None, "policy.updated", f"child:{family.child_id}", new={"n": n})
+        await u.commit()
+    pieces = await _export(app, db)(actor, family.child_id, None)  # its own audit row is the 251st
+    async with db.sessions() as session, session.begin():
+        await session.execute(text("DROP TRIGGER audit_log_no_update"))
+        newest = await session.scalar(select(func.max(AuditLog.seq))) or 0
+        await session.execute(
+            update(AuditLog).where(AuditLog.seq > newest - broken).values(new_value=text("'{broken'"))
+        )
+    if left is None:  # a whole page is unreadable: the text stops unfinished
+        with pytest.raises(RuntimeError):
+            [piece async for piece in pieces]
+        return
+    data = json.loads("".join([piece async for piece in pieces]))
+    assert (len(data["audit"]), data["complete"]) == (left, False)

@@ -5,7 +5,8 @@ then the text is produced piece by piece: an error before the first byte is an o
 The three long lists are read in pages, each in its own short read transaction, and nothing is yielded
 inside one: a slow download never holds a database snapshot open (SQLite could not shorten its WAL file).
 
-``"complete": true`` is the last key. A download that stopped midway is not valid JSON.
+``"complete": true`` is the last key. A download that stopped midway is not valid JSON, and it is ``false``
+when an audit row was altered in the database: an unreadable one is missing from the list.
 
 A fixed list of fields, never a dump of rows: no signature, hash, key, fingerprint or other child's data.
 
@@ -98,42 +99,51 @@ class ExportChild:
     async def _text(
         self, actor: Actor, child_id: uuid.UUID, head: Json, pc_numbers: dict[uuid.UUID, int]
     ) -> AsyncIterator[str]:
-        async def totals(after: UsageTotal | None) -> list[UsageTotal]:
-            async with self._reader as r:
-                return await r.exports.totals_page(child_id, after, self._page, actor)
+        audit_intact = True
 
-        async def events(after: ExportEvent | None) -> list[ExportEvent]:
+        async def totals(after: UsageTotal | None) -> tuple[list[UsageTotal], bool]:
             async with self._reader as r:
-                return await r.exports.events_page(child_id, after, self._page, actor)
+                rows = await r.exports.totals_page(child_id, after, self._page, actor)
+            return rows, len(rows) == self._page
 
-        async def audit(after: AuditRow | None) -> list[AuditRow]:
+        async def events(after: ExportEvent | None) -> tuple[list[ExportEvent], bool]:
+            async with self._reader as r:
+                rows = await r.exports.events_page(child_id, after, self._page, actor)
+            return rows, len(rows) == self._page
+
+        async def audit(after: AuditRow | None) -> tuple[list[AuditRow], bool]:
+            nonlocal audit_intact
             before = None if after is None else after.seq
             async with self._reader as r:
-                return list((await r.audit.page_for_child(actor, child_id, before, AUDIT_PAGE)).rows)
+                shown = await r.audit.page_for_child(actor, child_id, before, AUDIT_PAGE)
+            audit_intact = audit_intact and shown.chain_intact
+            return list(shown.rows), shown.has_more  # a page can be short: unreadable rows are left out
 
         yield _dumps(head)[:-1]  # without its closing brace
-        async for piece in _list("daily_totals", totals, _total, self._page):
+        async for piece in _list("daily_totals", totals, _total):
             yield piece
-        async for piece in _list("events", events, lambda e: _event(e, pc_numbers), self._page):
+        async for piece in _list("events", events, lambda e: _event(e, pc_numbers)):
             yield piece
-        async for piece in _list("audit", audit, _audit, AUDIT_PAGE):
+        async for piece in _list("audit", audit, _audit):
             yield piece
-        yield ',\n"complete": true}\n'
+        yield f',\n"complete": {_dumps(audit_intact)}}}\n'
 
 
 async def _list[Row](
-    key: str, read: Callable[[Row | None], Awaitable[list[Row]]], show: Callable[[Row], Json], page: int
+    key: str, read: Callable[[Row | None], Awaitable[tuple[list[Row], bool]]], show: Callable[[Row], Json]
 ) -> AsyncIterator[str]:
-    """``,"key": [ … ]``, one row per line, read ``page`` rows at a time after the last one seen."""
+    """``,"key": [ … ]``, one row per line. ``read`` gives the page after the last row seen, and whether more follow."""
     yield f',\n"{key}": ['
     last: Row | None = None
     while True:
-        rows = await read(last)
+        rows, more = await read(last)
         if rows:
             yield ("" if last is None else ",") + _lines(show(row) for row in rows)
             last = rows[-1]
-        if len(rows) < page:
+        if not more:
             break
+        if not rows:
+            raise RuntimeError(f"{key}: no readable row to continue from")  # the file ends unfinished
     yield "]"
 
 
@@ -141,7 +151,7 @@ def _lines(rows: Iterable[Json]) -> str:
     return "\n" + ",\n".join(_dumps(row) for row in rows)
 
 
-def _dumps(value: Json) -> str:
+def _dumps(value: Json | bool) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 

@@ -566,6 +566,10 @@ class SignupRequestRepo(Protocol):
         """The live link of one address (phase 1 of account deletion, T-046 D8); spent rows stay."""
         ...
 
+    async def forget_email(self, email_hash: str) -> int:
+        """Blank the address in the rows left (T-125): an expired link keeps it. The rows stay for the mail limits."""
+        ...
+
     async def delete_created_before(self, cutoff: datetime) -> int: ...
 
 
