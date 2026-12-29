@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 5c304c29fafa13e222f0e955a4d56ba160d24cbb79089ac2d58aa760d7f6a93d — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: f0cf91146975ca738abd4aa658c18d9aef3b2dc8bcf2dbfa1a11680296334d91 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -876,6 +876,18 @@ The agent (its part: #143) sends `GET /notices` on its open HTTP/2 connection `[
 
 **Reliability.** The GET writes nothing, so a retry after a lost answer is safe. Over the limit, 429 carries `Retry-After` in seconds. There is no `ETag`: the agent asks rarely and the answer is usually small, so a 304 would save little (at most ≈ 4 KB a call).
 
+### 10.13 Deleting an account and downloading a child's data (T-125)
+
+**The download** (`GET /children/{cid}/export`) is the largest response of the API. Measured in a test: 200 000 events give more than 20 MB of JSON (from about 100 B per event, before compression), while the server's memory grows by less than 8 MB.
+
+- **The length is not known in advance.** The server sends while it still reads the database, so there is no `Content-Length`: HTTP/1.1 between Uvicorn and Caddy uses `Transfer-Encoding: chunked`, HTTP/2 between Caddy and the browser uses DATA frames, the last one with `END_STREAM` `[2-49]`. So the browser cannot show a percentage.
+- **Knowing that a file is whole.** The last key is `"complete": true`. If the connection breaks midway, the JSON is not closed and cannot be parsed, so a partial file never passes as a whole one. A download cannot be resumed (`Range`); it starts again.
+- **A slow client.** When the receive window is full (flow control of TCP, and of each HTTP/2 stream), the server stops reading the next page instead of piling data up in RAM. Each page of 1 000 rows is its own short read transaction, so a slow download holds no SQLite snapshot and does not block heartbeats or uploads.
+- **Time (calculated, not measured).** 20 MB uncompressed over a 10 Mbps link takes ≈ 16 s; bandwidth decides here, not the RTT. The JSON repeats its keys, so it compresses well if Caddy has `encode` on.
+- **Limits:** 5 an hour and 1 at a time per account; a second one at the same time gets 429 with `Retry-After: 60`.
+
+**Deleting the account** (`POST /auth/delete-account`) sends a body of about 100 B and gets a 202 without a body: 1 RTT plus the Argon2id password check. The server answers as soon as the account is closed and erases the data afterwards, so the wait does not depend on the number of events. 202 means "accepted, not finished" `[2-26]`…`[2-30]`. Each (child, PC) pair gets one signed `deprovision`: over the WebSocket if the PC is connected, otherwise at its next heartbeat, for up to 30 days. If the 202 is lost and the request is sent again, the answer is 401, because the session is gone: after a timed-out attempt a page should read a 401 as "the account may already be deleted".
+
 ## 11. Wireshark labs
 
 > Only perform these on the team's own machines in the lab. Do not capture packets on other people's networks.
@@ -935,6 +947,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F3.2 Parent report | 7 + 4 | Two HTTP/2 GETs, JSON, `no-store`, IW10; server-side rollup (no network traffic) | `[2-25]`, `[2-42]`…`[2-52]`, `[3-119]`…`[3-122]`, `[1-47]`…`[1-49]` |
 | NT3 Child requests | 7 + 4 | `POST` idempotent by `eid` (201/200), polling with ETag, signed WS push with heartbeat fallback, expiry sweep | `[2-25]`, `[2-48]`, `[2-49]`, `[3-86]`, `[3-104]`, `[4-64]`…`[4-68]` |
 | F5 Signup / password reset mail | 7 + 4 | SMTP submission + STARTTLS (push, server is the client), one session per mail, retries with jitter; 202 before any mail; 503 `server_busy` | `[2-58]`…`[2-67]`, `[2-56]`, `[2-26]`…`[2-30]`, `[3-86]`, `[3-104]`, `[3-106]` |
+| F3.4 Account deletion / child data download | 7 + 4 | `POST` answers 202 and erases afterwards; a large JSON file streamed without `Content-Length` (chunked, DATA frames), flow control with a slow client | `[2-26]`…`[2-30]`, `[2-49]` |
 | Lab network | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
 | Wi-Fi | 2 + 1 | CSMA/CA, association | `[7-59]`…`[7-74]`, `[7-100]` |
 | Management | 7 | heartbeat/metrics ~ SNMP | `[5-107]`…`[5-109]` |
