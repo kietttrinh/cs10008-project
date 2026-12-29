@@ -118,7 +118,7 @@ def test_f6_2_grace_retranslate_keeps_countdown() -> None:
     assert vi_snap.remaining_sec == 43
     assert vi_snap.title == "Lưu bài nhé!"
     assert "43" in vi_snap.body
-    assert vi_snap.done_label == "Em lưu bài xong rồi"
+    assert vi_snap.done_label == "Con lưu bài xong rồi"
     assert vi_snap.more_time_label == "Xin thêm giờ"
     assert "43s" in vi_snap.compact_countdown
     assert vi_snap.minimize_tip == "Thu gọn"
