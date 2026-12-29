@@ -2,6 +2,8 @@
 
 These five labs are the client part of the report section "Network analysis" (`docs/en/03_NETWORK_ANALYSIS.md` §11, requirements F2.3, F2.5, F2.6). Each lab gives you: a capture to record, the traffic to send, the packets to look for, and a script that checks the capture so the answer is not only a screenshot.
 
+> **OGK already installed on the PC?** Use [`WIRESHARK_MANUAL.md`](WIRESHARK_MANUAL.md): the same labs by hand in the Wireshark window, without the developer demo.
+
 > **Own machines only.** Capture only on the team's own test machine. Never capture on someone else's network. Use a dedicated lab VM with nothing else running: a capture saves every packet that passes the capture filter, including other programs' traffic.
 
 > **Captures are never committed.** `*.pcap`, `*.pcapng` and `*.cap` are git-ignored. Save them under `$env:TEMP\ogk-labs`, outside the repository, and delete the folder when the demo is over (section 6).
