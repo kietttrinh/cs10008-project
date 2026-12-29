@@ -127,7 +127,7 @@ Use a disposable test VM: the commands add Windows Firewall rules and machine-wi
    Get-NetFirewallRule -DisplayName "OGK*"
    ```
 
-   If `doh-apply` prints `doh_apply_failed`, run `doh-apply` again: it builds the new rule set next to the old one, checks it and only then removes the old one, so a failure never removes protection. Do not run `doh-restore` after a failed apply; it removes all hardening and is only for switching the protections off. `doh_apply_busy` means another `doh-apply` or `doh-restore` is running.
+   If `doh-apply` prints `doh_apply_failed`, note the `reason=` text if there is one (`doh_apply_timeout`: one PowerShell process took more than 120 s) and run `doh-apply` again: it builds the new rule set next to the old one, checks it and only then removes the old one, so a failure never removes protection. Do not run `doh-restore` after a failed apply; it removes all hardening and is only for switching the protections off. `doh_apply_busy` means another `doh-apply` or `doh-restore` is running.
 
    T-083 checks on the VM (Administrator): the rules of one apply share the group `OGK-hard-<id>` (`Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object Group -like "OGK-hard-*"`); after a second `doh-apply` only one such group is left. Read back one rule and confirm the program path and remote address spelling match the plan: `Get-NetFirewallRule -Group "OGK-hard-*" | Get-NetFirewallApplicationFilter`, `... | Get-NetFirewallAddressFilter`. Create an unrelated rule and a legacy `OGK block DoH legacy` rule without a group, run `doh-apply`, and confirm only the unrelated rule and the new group remain. Kill `doh-apply` once while it is adding rules and once while it is removing the old rules, run it again after each kill, and probe a fresh TCP and UDP connection to a blocked port throughout: the old protection must hold until the new set is enabled. Run two `doh-apply` windows at once: the second prints `doh_apply_busy`.
 
@@ -796,9 +796,9 @@ Run these steps at the VM's local console from the repository root. The service 
 
 Paste back the test results, the number of rows shown, and whether steps 4 to 6 behaved as described. Omit account names, session numbers and program names.
 
-### T-103 `app_stop` events (hourly usage rows)
+### T-103 `app_stop` events (usage rows)
 
-The agent writes one `app_stop` row per program per hour (see 03 §5.9). The production bucket is 3 600 s and cannot be changed, so these steps check the unit and wiring tests and then look at the rows after a graceful stop. Use a fresh test data folder.
+The agent writes one `app_stop` row per program every 5 minutes of use; `ts` is the start of the hour (see 03 §5.9). The interval cannot be changed, so these steps check the unit and wiring tests and then look at the rows after a graceful stop. Use a fresh test data folder.
 
 1. Run the unit, agent and wiring tests.
 
@@ -815,7 +815,7 @@ The agent writes one `app_stop` row per program per hour (see 03 §5.9). The pro
    & .\.venv\Scripts\python.exe -c "import sqlite3,json,sys; rows=[json.loads(b) for (b,) in sqlite3.connect(sys.argv[1]).execute('select body from outbox')]; mine=[r['duration_sec'] for r in rows if r['type']=='app_stop' and r['subject']=='notepad.exe']; print(len(mine), sum(mine))" $db
    ```
 
-   The command prints two numbers: how many `notepad.exe` rows there are and their total seconds (it never prints another program name). Expect one row whose seconds are about the time you used the program (the row's `ts` is the start of the hour, in UTC).
+   The command prints two numbers: how many `notepad.exe` rows there are and their total seconds (it never prints another program name). Expect one row whose seconds are about the time you used the program. A 5-minute flush inside those two minutes splits it: then there are two rows, or one shorter row if the first was already uploaded; repeat the step (the row's `ts` is the start of the hour, in UTC).
 
 4. Start the agent again, use the program for a minute, then run the purge command from the dashboard or the dev server. Expect no `app_stop` row for that minute in the outbox afterwards.
 
@@ -872,6 +872,34 @@ The agent writes one `domain_query` row per registrable domain (eTLD+1) per hour
    Read `$data\outbox.sqlite3` again with the command from step 3. Expect no new `domain_query` row or minute for `news.example` recorded while the screen was locked (the reporting gate is closed when the session is locked).
 
 Paste back the test results, the `domain_query` row count, reserved `subject` and `duration_sec` for `news.example` before and after the lock check. Omit account names and session numbers.
+
+### T-116 setup wizard
+
+The wizard is Pascal Script and only runs on Windows, so these rows are checked by hand. Build with `uv run --no-sync python apps\agent\installer\build.py`, then start `dist\OGK-Setup.exe /LOG=C:\ogk-setup.log` as the parent. Accounts: `kid` (standard), the parent (administrator), and one disabled account made with `net user t116off * /add` and `net user t116off /active:no`. Take a screenshot of every page.
+
+| # | Do | Expect |
+|---|---|---|
+| W0 | Start setup, look at the first window, then run the wizard once in each language | It asks for the language; after that every page, button and refusal is in that language only |
+| W1 | Open the agreement page | Headings and bullets, Vietnamese letters correct, no raw RTF codes; nothing preselected; "Next" is off |
+| W2 | Scroll the box to the end | After the agreement comes the full notice in the same language; no Markdown signs; no button under the box |
+| W3 | Go on to the account page | A "please wait" page, then a list with names only; the parent is grey; the "?" button explains why; `t116off` and Guest are not listed |
+| W4 | "Create account…", add a standard account, "Refresh list" | A Windows account page opens; the new account appears; the earlier choice is kept |
+| W5 | Choose "Another account" (the box for the name appears, and goes away for any other row) and type `t116off`, then `Guest` | Refused before anything is copied |
+| W6 | Folder page with `C:\ogk-real\connection` present | The box is filled in and the server address is shown |
+| W7 | Type a folder without `config.toml` | Refused on this page |
+| W8 | Empty the box and click "Next" | A question; "No" is the default and goes back |
+| W9 | Summary page | Program folder, data folder, account and server address |
+| W10 | Press "Cancel" here | `sc.exe query OGKService` finds nothing; DNS is unchanged |
+| W11 | Install and pair, then run setup again: "Update", "Pair again", "Add a child" | `kid` can be picked in the first two and is grey in the third; the summary shows "Unchanged" for "Update" |
+| W12 | `Select-String` the log for the account names | Record what is found; the list step must not write them |
+| W13 | `icacls C:\ogk-real\connection /grant "Users:(OI)(CI)M"`, start setup on a fresh PC | The folder is not suggested; undo with `/remove Users` |
+| W14 | Install on a slow PC (each PowerShell call takes 4 s or more), then `Get-Service OGKService` and `Get-Content C:\ProgramData\OGK\logs\agent.log -Tail 20` | `Running` within 25 s; `dns_upstreams` appears in the log later, once the background read has finished (about 40 s) |
+| W15 | In a VMware guest with NAT networking, after `dns_upstreams` is in the log: `nslookup wikipedia.org. 127.0.0.1` | At least one address, not only the name. The VMware DNS proxy misplaces the EDNS record; the agent asks it again without EDNS |
+| W16 | Display scale 150% or 200%, run setup on a PC that has OGK, then look at the first page and the account page | Every radio button is a full circle; nothing is cut off on the left |
+| W17 | On a connected PC where OGK has already pointed the adapters at itself: `Restart-Service OGKService; Start-Sleep 5; nslookup wikipedia.org. 127.0.0.1`, then `Get-Content C:\ProgramData\OGK\logs\agent.log -Tail 20`. Repeat with a restart of the PC | An address at once; `dns_quick_upstreams` is in the log before `dns_upstreams`. After a cold boot it may take a few seconds more, until the network has an address |
+| W18 | With `kid` at the console and `dns_upstreams` in the log: disconnect the network for 2 minutes, connect it to the same network again, then `nslookup wikipedia.org. 127.0.0.1` every few seconds. Repeat by suspending and resuming the VM | An address within about 10 s of Windows having an IP address; `dns_quick_upstreams` appears again in the log if the guard had lost its resolvers |
+
+Afterwards: `net user t116off /delete`, and delete the account made in W4.
 
 ### Scripted demo scenarios
 

@@ -10,7 +10,7 @@ Related guides: [`WINDOWS_TESTING.md`](WINDOWS_TESTING.md) (how to prepare a tes
 
 | Name | What it is | Needs |
 |---|---|---|
-| **Dev machine** | The computer that builds the installer and runs the Python tools (`sign_policy`, `dev_server`, `dns_suite`, `latency_run`, `demo_auto`) | Windows 10/11 for the build; any OS for the tools; the repository with `uv sync --all-packages --extra build --extra tray` |
+| **Dev machine** | The computer that builds the installer and runs the Python tools (`sign_policy`, `dev_server`, `dns_suite`, `latency_run`, `demo_auto`) | Windows 10/11 for the build; any OS for the tools; the repository with `uv sync --locked --all-packages --extra build --extra tray` |
 | **Target VM** | A clean Windows 10/11 x64 VM, **no Python**, snapshot "clean" taken before anything else | Two accounts: the parent (Administrator) and the child (**Standard** account). A network the dev machine can reach |
 | **Lab VM** | A Windows VM with Python (see `WINDOWS_TESTING.md` §1), used only where a row says so | The repository and `uv`; Wireshark with Npcap for the capture rows |
 
@@ -27,7 +27,7 @@ Rules for every run:
 ### 2.1 Build (dev machine, Windows)
 
 ```powershell
-uv sync --all-packages --extra build --extra tray
+uv sync --locked --all-packages --extra build --extra tray
 uv run --no-sync python apps\agent\installer\build.py
 ```
 
@@ -66,7 +66,7 @@ Use `<work>` for a scratch folder on the dev machine (for example `$env:TEMP\ogk
 Run `OGK-Setup.exe` (accept the administrator prompt). Walk the pages and record what you see:
 
 1. The consent page shows Vietnamese then English and the accept option "I am the parent or legal guardian of this child and I agree". Its text also tells the parent that **enforcement is suspended while the tray is absent** (NT1: no tray, no enforcement), which is the behaviour rows A13 and the no-tray rows check. Choose "I do not agree" and cancel once: nothing is changed (row **V02**).
-2. Run the setup again, accept, enter the child's Windows account name, choose the provisioning folder `C:\OGK-stage\bundle` (type it or use the Browse button; the box may be left empty, for example on an upgrade).
+2. Run the setup again, accept, pick the child's Windows account in the list, choose the provisioning folder `C:\OGK-stage\bundle` (type it or use the Browse button; the box may be left empty, for example on an upgrade).
 3. Wait for the finish page. Run the first-install checks of rows **V01**, **V03**, **V04**.
 4. **Delete the staged bundle** (it holds the plaintext token), then check row **V15**: `Remove-Item -Recurse -Force C:\OGK-stage`. Do this only after the install succeeded; if it failed, keep the folder for the retry and delete it as soon as a retry succeeds.
 
@@ -80,7 +80,7 @@ Run `OGK-Setup.exe` (accept the administrator prompt). Walk the pages and record
 |---|---|---|---|---|---|---|
 | V01 | First install, frozen start-up | Target VM (parent) | Clean snapshot, wizard run as in 2.3 | After the finish page: `sc.exe query OGKService`, `& "C:\Program Files\OGK\ogk-service\ogk-service.exe" status` | Service `RUNNING`; `status` is healthy for every module; no hard-coded English fallback name | |
 | V02 | Consent first, declining changes nothing | Target VM (parent) | Clean snapshot | Start the wizard, do not accept, cancel. Then `sc.exe query OGKService` and `Test-Path "C:\Program Files\OGK"` | Service not found (1060); folder absent; adapter DNS unchanged | |
-| V03 | Frozen catalog texts | Target VM (parent) | V01 done | `sc.exe qc OGKService` or `services.msc`; `& "C:\Program Files\OGK\ogk-service\ogk-service.exe" setup texts --out "$env:TEMP\ogk-texts"` then open `messages.iss` | Display name and description equal the catalog text (not an English fallback); both files exist with Vietnamese and English text | |
+| V03 | Frozen catalog texts | Target VM (parent) | V01 done | `sc.exe qc OGKService` or `services.msc`; `& "C:\Program Files\OGK\ogk-service\ogk-service.exe" setup texts --out "$env:TEMP\ogk-texts" --notices "C:\Program Files\OGK\ogk-service"` then open `messages.iss` | Display name and description equal the catalog text (not an English fallback); `messages.iss` has `vi.` and `en.` lines and there is one agreement per language | |
 | V04 | tzdata and metadata bundled | Target VM (parent) | V01 done; the policy of 2.2 step 5 (`--tz Asia/Ho_Chi_Minh`) published on the lab server | Wait for the policy sync (at most 60 s); `ogk-service.exe status` | The policy version equals the signed one; no time-zone error is reported | |
 | V05 | `secrets` ACL, no deadlock | Target VM (parent) | V01 done | `icacls "C:\ProgramData\OGK"`, `icacls "C:\ProgramData\OGK\secrets"`; as the child run `Get-ChildItem "C:\ProgramData\OGK"` | Only SYSTEM and Administrators in the ACL; no inherited Users entry; the child's read fails | |
 | V06 | Service registration | Target VM (parent) | V01 done | `sc.exe qc OGKService`, `sc.exe qfailure OGKService` | Quoted image path under `C:\Program Files\OGK\ogk-service\`; `AUTO_START`; recovery restart after 5 s, 5 s, 30 s; reset 86400 s | |
@@ -259,7 +259,7 @@ Use this only if the uninstaller cannot finish (the files were damaged or quaran
 - An antivirus that quarantines the installed exe has no repair path: use Manual recovery.
 - The DoH lab step is for a disposable lab VM only; its rules outlive the tray and must be undone before the VM is used for anything else.
 - The parent's own Administrator session is enforced if it is the console user (see the isolation note in section 1).
-- Usage rows (`app_stop`, `domain_query`) are estimates written once an hour or at a graceful stop; the lab server only counts them, per event type, and can scope the count by subject suffix (rows A17 and A18). The per-program and per-site totals are checked with the real server and the parent report.
+- Usage rows (`app_stop`, `domain_query`) are estimates written every 5 minutes (`app_stop`), once an hour (`domain_query`), or at a graceful stop; the lab server only counts them, per event type, and can scope the count by subject suffix (rows A17 and A18). The per-program and per-site totals are checked with the real server and the parent report.
 - The lab build is unsigned, so SmartScreen may warn; Windows Home may ignore `HideFastUserSwitching` (record the edition).
 - Unlisted executables and DoT/DoH to unlisted resolvers (T-081/T-082 limits); a local Administrator can remove everything (by design).
 

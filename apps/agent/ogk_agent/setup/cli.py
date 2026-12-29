@@ -1,7 +1,10 @@
 """CLI dispatcher and output contract for `ogk-service.exe setup <step>` (spec §0b).
 
+`--lang vi|en` before the step picks one language for the messages; without it both are printed.
+
 Output contract (read by the Inno Setup wizard via `ExecAndCaptureOutput`):
 - Lines before the last line: catalog message in Vietnamese, then English.
+  A successful connection preview prints the server address instead.
 - Last stdout line: `RESULT <code>`.
 - Exit codes: 0 = done, 1 = refused or failed, 2 = usage or unsupported OS.
 
@@ -15,6 +18,7 @@ import logging
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack, suppress
+from contextvars import ContextVar
 from pathlib import Path
 
 import structlog
@@ -24,8 +28,10 @@ from ogk_agent.platform.ports import DohBlocker, SecretStore, SystemDnsConfigura
 from ogk_agent.platform.setup_ports import SetupHost
 from ogk_agent.service.logging_setup import drop_private_keys
 from ogk_agent.service.paths import resolve_service_data_dir
+from ogk_agent.setup.accounts import run_accounts
 from ogk_agent.setup.add_child import run_add_child
 from ogk_agent.setup.apply import run_apply
+from ogk_agent.setup.describe import run_describe_connection
 from ogk_agent.setup.pair import recover_after_failure, run_pair
 from ogk_agent.setup.preflight import run_preflight
 from ogk_agent.setup.remove import DEFAULT_VERIFY_HOST, run_remove
@@ -41,12 +47,19 @@ class _SetupArgumentParser(argparse.ArgumentParser):
         raise ValueError("setup_usage")
 
 
+# The language the parent chose in the wizard; None prints both.
+_language: ContextVar[str | None] = ContextVar("setup_language", default=None)
+
+
 def _build_parser() -> _SetupArgumentParser:
     parser = _SetupArgumentParser(prog="ogk-service setup", add_help=False)
     sub = parser.add_subparsers(dest="step", required=True)
 
+    _add_wizard_queries(sub)
+
     p_texts = sub.add_parser("texts", add_help=False)
     p_texts.add_argument("--out", required=True, type=Path)
+    p_texts.add_argument("--notices", required=True, type=Path)
 
     p_pre = sub.add_parser("preflight", add_help=False)
     p_pre.add_argument("--child", required=True)
@@ -72,6 +85,19 @@ def _build_parser() -> _SetupArgumentParser:
     p_remove = sub.add_parser("remove", add_help=False)
     p_remove.add_argument("--verify-host", default=DEFAULT_VERIFY_HOST)
     return parser
+
+
+def _add_wizard_queries(sub: argparse._SubParsersAction[_SetupArgumentParser]) -> None:
+    """Add the two commands that supply data to the wizard pages.
+
+    Owner: SV-Client · Task: T-116
+    """
+    accounts = sub.add_parser("accounts", add_help=False, allow_abbrev=False)
+    accounts.add_argument("--out", required=True, type=Path)
+
+    describe = sub.add_parser("describe-connection", add_help=False, allow_abbrev=False)
+    describe.add_argument("--folder", required=True, type=Path)
+    describe.add_argument("--require-protected", action="store_true")
 
 
 def _reconfigure_utf8_streams() -> None:
@@ -108,18 +134,27 @@ def _configure_stderr_logging() -> None:
     )
 
 
-def _run_texts_step(out_dir: Path) -> StepResult:
-    """Render `consent.txt` and `messages.iss` into `out_dir`."""
+def _run_texts_step(out_dir: Path, notices: Path) -> StepResult:
+    """Render the agreements and `messages.iss` into `out_dir`."""
     try:
-        render_setup_texts(out_dir)
+        render_setup_texts(out_dir, notices)
     except Exception:
         return StepResult(1, "texts_failed", "installer.apply_failed", {"code": "texts_failed"})
     return StepResult(0, "ok", "installer.preflight_ok")
 
 
-def _emit(result: StepResult) -> int:
-    """Print bilingual catalog lines followed by `RESULT <code>` and return `exit_code`."""
-    for line in bilingual_message(result.message_key, **result.params):
+def _emit(result: StepResult, *, address: str | None = None) -> int:
+    """Print the step's display lines and the wizard's final result code.
+
+    Owner: SV-Client · Task: T-116
+    """
+    if address is not None:
+        lines = [address]
+    else:
+        language = _language.get()
+        both = dict(zip(("vi", "en"), bilingual_message(result.message_key, **result.params), strict=True))
+        lines = [both[language]] if language in both else list(both.values())
+    for line in lines:
         print(line)
     print(f"RESULT {result.result_code}")
     return result.exit_code
@@ -320,6 +355,11 @@ def run_setup_cli(
     """
     _reconfigure_utf8_streams()
     _configure_stderr_logging()
+    # Taken off first, so the steps below see the same arguments with and without it.
+    _language.set(None)
+    if len(argv) >= 2 and argv[0] == "--lang":
+        _language.set(argv[1])
+        argv = argv[2:]
     if argv and argv[0] in _PRIVATE_FILE_STEPS:
         try:
             result = _run_pair_cli(
@@ -334,11 +374,10 @@ def run_setup_cli(
         except Exception:
             result = StepResult(1, "apply_error", "installer.apply_failed", {"code": "apply_error"})
         return _emit(result)
-    result = _run_legacy_cli(argv, platform, host, dns_configurator, doh_blocker, secret_store, install_dir, data_dir)
-    return _emit(result)
+    return _run_step_cli(argv, platform, host, dns_configurator, doh_blocker, secret_store, install_dir, data_dir)
 
 
-def _run_legacy_cli(
+def _run_step_cli(
     argv: Sequence[str],
     platform: str,
     host: SetupHost | None,
@@ -347,22 +386,33 @@ def _run_legacy_cli(
     secret_store: SecretStore | None,
     install_dir: Path | None,
     data_dir: Path | None,
-) -> StepResult:
-    """Dispatch the existing bundle and maintenance commands."""
+) -> int:
+    """Run setup commands that do not receive private input files.
+
+    Owner: SV-Client · Task: T-116
+    """
     try:
         parsed = _build_parser().parse_args(list(argv))
     except ValueError:
-        return StepResult(2, "usage", "installer.usage")
+        return _emit(StepResult(2, "usage", "installer.usage"))
     if parsed.step == "texts":
-        return _run_texts_step(parsed.out)
+        return _emit(_run_texts_step(parsed.out, parsed.notices))
     if platform != "win32" and host is None:
-        return StepResult(2, "windows_only", "installer.usage")
-    return _dispatch_windows_step(
+        return _emit(StepResult(2, "windows_only", "installer.usage"))
+    host = host if host is not None else _load_default_host()
+    if parsed.step == "describe-connection":
+        result, address = run_describe_connection(parsed.folder, host=host, require_protected=parsed.require_protected)
+        return _emit(result, address=address)
+    data_dir = data_dir if data_dir is not None else resolve_service_data_dir(platform=platform)
+    if parsed.step == "accounts":
+        return _emit(run_accounts(host=host, out=parsed.out, data_dir=data_dir))
+    result = _dispatch_windows_step(
         parsed,
-        host=host if host is not None else _load_default_host(),
+        host=host,
         dns_configurator=dns_configurator,
         doh_blocker=doh_blocker,
         secret_store=secret_store,
         install_dir=install_dir if install_dir is not None else default_install_dir(),
-        data_dir=data_dir if data_dir is not None else resolve_service_data_dir(platform=platform),
+        data_dir=data_dir,
     )
+    return _emit(result)

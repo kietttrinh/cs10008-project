@@ -94,6 +94,19 @@ class RegistryValue:
     data: int | str | None = None
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class AccountRow:
+    """Read-only local account details for the wizard.
+
+    Owner: SV-Client · Task: T-116
+    """
+
+    name: str
+    full_name: str
+    rid: int
+    disabled: bool
+
+
 class SetupHost(Protocol):
     """OS boundary for `ogk-service.exe setup` commands.
 
@@ -109,6 +122,12 @@ class SetupHost(Protocol):
 
     def child_account_status(self, account_name: str) -> ChildAccountStatus:
         """Check whether `account_name` exists and is a Standard or Administrator account."""
+
+    def list_accounts(self) -> list[AccountRow]:
+        """Read local account details so the wizard can offer eligible accounts.
+
+        Owner: SV-Client · Task: T-116
+        """
 
     def machine_guid(self) -> str:
         """Read the stable local machine identifier for the salted pairing fingerprint."""

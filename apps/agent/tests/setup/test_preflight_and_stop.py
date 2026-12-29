@@ -19,6 +19,7 @@ from ogk_agent.setup.cli import run_setup_cli
 from ogk_agent.setup.preflight import run_preflight
 from ogk_agent.setup.result import SERVICE_SUBPATH
 from ogk_agent.setup.stop import run_stop
+from ogk_agent.setup.texts import bilingual_message
 
 
 def _adapter(servers: tuple[str, ...], *, index: int = 1, dhcp: bool = True) -> AdapterDns:
@@ -247,6 +248,7 @@ def test_t060_preflight_refuses_reparse_or_writable_or_untrusted_path(tmp_path: 
         )
         assert result.exit_code == 1
         assert result.result_code == "unsafe_path"
+        assert all(str(data_dir) in line for line in bilingual_message(result.message_key, **result.params))
 
 
 def test_t060_preflight_refuses_foreign_loopback_dns(tmp_path: Path) -> None:

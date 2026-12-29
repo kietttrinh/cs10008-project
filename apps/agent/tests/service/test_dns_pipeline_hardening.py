@@ -1444,3 +1444,32 @@ async def test_t064_cache_does_not_share_an_entry_between_checking_disabled_and_
     assert calls == [0]  # same needs: served from the cache
     await cache.handle(ctx(1), nxt)
     assert calls == [0, 1]  # a client that turned validation off must not get (or fill) the validated answer
+
+
+async def test_f2_3_a_proxy_that_puts_the_opt_record_among_the_answers_is_asked_again_without_it() -> None:
+    """T-116: VMware's NAT proxy inserts the OPT before the answers but still counts only the answers."""
+    queries: list[DNSRecord] = []
+
+    class Proxy(asyncio.DatagramProtocol):
+        def connection_made(self, transport) -> None:
+            self.transport = transport
+
+        def datagram_received(self, data, addr) -> None:
+            query = DNSRecord.parse(data)
+            queries.append(query)
+            head = DNSRecord(DNSHeader(id=query.header.id, qr=1), q=query.q).pack()
+            opt = b"\x00\x00\x29\x04\xd0\x00\x00\x00\x05\x00\x00" * len(query.ar)
+            answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04" + bytes([192, 0, 2, 7])
+            self.transport.sendto(head[:6] + b"\x00\x01" + head[8:] + opt + answer, addr)
+
+    transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(Proxy, local_addr=(HOST, 0))
+    try:
+        port = transport.get_extra_info("sockname")[1]
+        asked = DNSRecord.question("a.example")
+        reply = await UdpUpstream([(HOST, port)])(Ctx(asked, "a.example.", "A", Verdict()))
+    finally:
+        transport.close()
+    assert [str(rr.rdata) for rr in reply.rr] == ["192.0.2.7"]
+    assert reply.header.id == asked.header.id
+    assert [len(query.ar) for query in queries] == [1, 0]
+    assert queries[0].header.id != queries[1].header.id

@@ -54,6 +54,13 @@ _STAGE_MISMATCH = "doh_stage_mismatch"
 _ENABLE_UNCONFIRMED = "doh_enable_unconfirmed"
 _GENERATION_TAKEN = "doh_generation_taken"
 _GENERATION_TRIES = 3
+_APPLY_TIMEOUT = "doh_apply_timeout"
+# On a slow PC PowerShell needs 5 s to start and 11 s to read 28 rules back (measured on the test VM), so
+# the default limit of 20 s left no reserve. The callers are a person at a console, the uninstaller and the
+# clean-up after the last profile is removed; none of them needs a quick answer.
+_FIREWALL_TIMEOUT_S = 120.0
+# Windows refuses a command line longer than 32,767 characters; stay far below it.
+_BATCH_CHARS = 12_000
 _ENV_VARIABLE = re.compile(r"%([^%\\]+)%")
 _REMOTE_LIST = re.compile(r"\('[0-9A-Za-z:.\-/]+'(?:,'[0-9A-Za-z:.\-/]+')*\)")
 _BACKUP_KEY = "browser_policies"
@@ -732,13 +739,25 @@ class _PowerShellRuleStore(_RuleStore):
         self._shell = shell
 
     def stage(self, group: str, rules: Sequence[_Rule]) -> None:
-        for rule in rules:
-            self._add_rule(group, rule)
+        """Create the rules with as few PowerShell processes as possible: starting one costs seconds.
 
-    def _add_rule(self, group: str, rule: _Rule) -> None:
-        """Create one disabled rule; every value placed between quotes was checked first."""
+        The first failing command ends its script (ErrorActionPreference is Stop), so `run` still raises.
+        """
+        batch: list[str] = []
+        for rule in rules:
+            command = self._new_rule(group, rule)
+            if batch and len(" ".join((*batch, *command))) > _BATCH_CHARS:
+                self._shell.run(*batch)
+                batch = []
+            batch += [";", *command] if batch else command
+        if batch:
+            self._shell.run(*batch)
+
+    @staticmethod
+    def _new_rule(group: str, rule: _Rule) -> tuple[str, ...]:
+        """The command for one disabled rule; every value placed between quotes was checked first."""
         program = ("-Program", f"'{checked_program_path(PureWindowsPath(rule.program))}'") if rule.program else ()
-        self._shell.run(
+        return (
             "New-NetFirewallRule",
             "-Name",
             f"'{checked_rule_name(_checked_rule(rule).rule_id)}'",
@@ -830,7 +849,7 @@ class WindowsDohBlocker(DohBlocker):
         generation: Callable[[], str] = _new_generation,
         writer_lock: WriterLock | None = None,
     ) -> None:
-        self._shell = PowerShell(runner)
+        self._shell = PowerShell(runner, timeout=_FIREWALL_TIMEOUT_S)
         self._store = rule_store if rule_store is not None else _PowerShellRuleStore(self._shell)
         self._backup = backup_store if backup_store is not None else FileBackupStore(data_dir)
         self._registry = registry if registry is not None else _WindowsPolicyRegistry()
@@ -959,7 +978,7 @@ class WindowsDohBlocker(DohBlocker):
         try:
             self._store.stage(group, rules)
             _check_staged(self._store.staged(group), rules, self._environ)
-        except Exception:
+        except BaseException:  # Ctrl+C as well: it must not leave half a group behind
             self._discard(group)
             raise
         self._store.enable(group)
@@ -1007,7 +1026,7 @@ class WindowsDohBlocker(DohBlocker):
                 self._write_policies(policies, saved, allow_proxy)
         except TimeoutExpired:
             # A subprocess timeout includes the command, including addresses and executable paths.
-            raise RuntimeError("doh_apply_failed") from None
+            raise RuntimeError(_APPLY_TIMEOUT) from None
         except OSError as exc:
             if exc.filename is not None:
                 raise RuntimeError("doh_apply_failed") from None

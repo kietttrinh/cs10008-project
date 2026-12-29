@@ -2,6 +2,7 @@
 
 import json
 import re
+import subprocess
 import sys
 import tempfile
 from collections import Counter
@@ -12,7 +13,7 @@ from typing import Any
 
 import pytest
 from ogk_agent.platform.ports import DohEndpoint, DohStatus
-from ogk_agent.platform.windows.commandrun import CommandResult
+from ogk_agent.platform.windows.commandrun import CommandResult, PowerShell
 from ogk_agent.platform.windows.firewall import (
     DohBackupError,
     FileBackupStore,
@@ -97,7 +98,8 @@ class FakeRunner:
 
     def __init__(self) -> None:
         self.items: dict[str, dict[str, Any]] = {}
-        self.calls: list[tuple[str, ...]] = []
+        self.calls: list[tuple[str, ...]] = []  # single commands, also when one process ran several
+        self.launches: list[tuple[int, float]] = []  # per PowerShell process: script length and time limit
         self.fail_at: int | None = None
         self.fail_mode = "before"
         self._count = 0
@@ -126,7 +128,14 @@ class FakeRunner:
         )
 
     def run(self, args: Sequence[str], *, timeout: float = 20.0) -> CommandResult:
-        command = tuple(args[7:])
+        self.launches.append((len(subprocess.list2cmdline(args)), timeout))
+        for command in split_commands(args[7:]):
+            result = self._run_one(command)
+            if result.returncode:  # with ErrorActionPreference=Stop the first error ends the script
+                return result
+        return result
+
+    def _run_one(self, command: tuple[str, ...]) -> CommandResult:
         self.calls.append(command)
         index, self._count = self._count, self._count + 1
         if index == self.fail_at and self.fail_mode == "before":
@@ -205,6 +214,17 @@ class FakeRunner:
             doomed = [name for name, item in self.items.items() if self._owned(item, keep.group(1) if keep else None)]
         for name in doomed:
             del self.items[name]
+
+
+def split_commands(tokens: Sequence[str]) -> list[tuple[str, ...]]:
+    """Split one script at its `;` tokens, the way PowerShell runs several commands in one process."""
+    commands: list[list[str]] = [[]]
+    for token in tokens:
+        if token == ";":
+            commands.append([])
+        else:
+            commands[-1].append(token)
+    return [tuple(command) for command in commands]
 
 
 def options(command: Sequence[str]) -> dict[str, str]:
@@ -349,6 +369,43 @@ def test_rules_use_exact_powershell_arguments() -> None:
     assert kinds[7:] == ["& { try {", "Enable-NetFirewallRule", "& { try {", "Get-NetFirewallRule"]
     assert "$_.Group -ne 'OGK-hard-00000000000a'" in runner.calls[-1][5]  # the sweep keeps the new group
     assert "Remove-NetFirewallRule" in runner.calls[-1][-1]
+
+
+def test_f2_6_apply_starts_few_processes_and_gives_each_enough_time() -> None:
+    """A slow PC needs 5 s to start PowerShell and 11 s to read 28 rules back (measured on the test VM).
+
+    One process per rule took minutes, and the default 20 s limit left no reserve.
+    """
+    runner, backup = FakeRunner(), MemoryBackup()
+    endpoints = [DohEndpoint(f"doh-{n}.test", (f"192.0.2.{n}", f"2001:db8::{n}")) for n in range(1, 21)]
+    blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=FakeRegistry(backup), environ={})
+    blocker.apply(endpoints, dot_server="192.0.2.200")
+    created = [command for command in runner.calls if command[0] == "New-NetFirewallRule"]
+    assert len(created) >= 42
+    assert len(runner.launches) <= 9
+    assert max(length for length, _ in runner.launches) < 32_000  # Windows refuses a longer command line
+    blocker.restore()
+    assert min(limit for _, limit in runner.launches) >= 120
+
+
+def test_f2_6_a_long_endpoint_list_is_split_over_several_command_lines() -> None:
+    """All these rules in one process would pass the 32,767 characters that Windows allows."""
+    runner, backup = FakeRunner(), MemoryBackup()
+    endpoints = [DohEndpoint(f"doh-{n}.test", (f"192.0.2.{n}", f"2001:db8::{n}")) for n in range(1, 121)]
+    blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=FakeRegistry(backup), environ={})
+    blocker.apply(endpoints)
+    assert blocker.status().firewall_rules == 242
+    lengths = [length for length, _ in runner.launches]
+    assert sum(lengths) > 40_000 and max(lengths) < 20_000
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="runs the real PowerShell")
+def test_f2_6_real_powershell_runs_a_batch_in_order_and_stops_at_the_first_error() -> None:
+    """The staging relies on both: every command of a batch runs, and an error is never passed over."""
+    shell = PowerShell(timeout=120)
+    assert shell.run("Write-Output", "'one'", ";", "Write-Output", "'two'").split() == ["one", "two"]
+    with pytest.raises(RuntimeError, match="PowerShell exited with code"):
+        shell.run("Get-NetFirewallRule", "-Name", "'OGK-no-such-rule'", ";", "Write-Output", "'two'")
 
 
 def test_restore_keeps_new_unrelated_value_in_created_key(tmp_path: Path) -> None:

@@ -39,8 +39,9 @@ class SubprocessCommandRunner(CommandRunner):
 class PowerShell:
     """Target the system executable and share its JSON and error handling."""
 
-    def __init__(self, runner: CommandRunner | None = None) -> None:
+    def __init__(self, runner: CommandRunner | None = None, *, timeout: float = 20.0) -> None:
         self._runner = runner if runner is not None else SubprocessCommandRunner()
+        self._timeout = timeout  # seconds that one PowerShell process may take
 
     def run(self, *arguments: str) -> str:
         """Run trusted script tokens with any variable values validated by the caller."""
@@ -56,7 +57,8 @@ class PowerShell:
                 "-Command",
                 "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);",
                 *arguments,
-            ]
+            ],
+            timeout=self._timeout,
         )
         if result.returncode:
             # Provider errors can contain interface names, so keep them out of agent logs.

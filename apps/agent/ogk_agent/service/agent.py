@@ -18,7 +18,6 @@ import asyncio
 import codecs
 import contextlib
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -42,9 +41,6 @@ from ogk_agent.modules.dns_config import (
     BACKUP_FILENAME,
     DnsBackup,
     DnsConfigModule,
-    adapter_guids_of,
-    select_upstreams,
-    static_upstreams,
 )
 from ogk_agent.modules.dns_guard.dot_policy import DotPolicyUpstream, FailClosedUpstream, canonical_addresses
 from ogk_agent.modules.dns_guard.dot_upstream import DotUpstream
@@ -590,16 +586,11 @@ def _build_dns_modules(
 
         configurator = WindowsDnsConfigurator()
     backup = DnsBackup(ctx.data_dir / BACKUP_FILENAME)
-    try:
-        # Same order as the adapter pass: hand-set DNS first, so a restart never falls back to DHCP.
-        adapters = configurator.adapters()
-        static = static_upstreams(backup.load() or [], adapters, adapter_guids_of(configurator))
-        servers = select_upstreams(configurator, static=static)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        # The first adapter pass can retry discovery. Until then, forwarding returns SERVFAIL.
-        log.warning("dns_upstream_discovery_failed")
-        servers = []
-    upstream = _dns_upstream(ctx, (startup.dot_config, startup.dot_error), servers)
+    # Do not ask Windows for its resolvers here. That is six or seven PowerShell calls, about 38 s on a slow
+    # PC, and the service must report RUNNING within START_DEADLINE_S (T-116). The adapter
+    # module finds them in the background: from the Registry at once, then with the full read. Until the first
+    # of the two answers, the guard answers SERVFAIL.
+    upstream = _dns_upstream(ctx, (startup.dot_config, startup.dot_error), [])
 
     doh_hosts = [endpoint.host for endpoint in find_doh_endpoints(ctx.data_dir)]
     exact_hosts = [startup.server_host] if startup.server_host else []  # the OGK server: this exact name only
@@ -614,7 +605,7 @@ def _build_dns_modules(
         flush_resolver=configurator.flush,
     )
     _bind_dns_gate(bus, gate, guard)
-    set_upstreams = _upstream_setter(upstream, guard.flush_cache, servers)
+    set_upstreams = _upstream_setter(upstream, guard.flush_cache)
     dns_config = DnsConfigModule(
         bus,
         ctx,
@@ -662,9 +653,10 @@ def _upstream_setter(
 ) -> Callable[[list[str]], None]:
     """Build the callback the adapter pass uses to hand over a new resolver list.
 
-    `flush_cache` clears the guard's answer cache. It runs for the DoT policy and the fail-closed upstream, whose
-    answers depend on WHICH resolvers exist: after a roam, an answer cached through the old pinned resolver must
-    not be served in place of the SERVFAIL that strict mode owes the client. It runs only when the list really
+    `flush_cache` clears the guard's answer cache, because answers depend on WHICH resolvers exist: after a roam,
+    an answer cached through the old pinned resolver must not be served in place of the SERVFAIL that strict mode
+    owes the client, and an answer of the router must not outlive the switch to a filtering resolver (T-116). It
+    runs only when the list really
     changed: the adapter pass repeats every 30 seconds with the list it already has, and flushing each time would
     empty the cache for no reason. "Changed" compares the canonical, ordered lists (the order decides who is asked).
     """
@@ -692,6 +684,8 @@ def _upstream_setter(
             return
         # Replace the list so a query in progress can finish walking its old list.
         upstream.servers = [(server, 53) for server in servers]
+        if changed(servers):
+            flush_cache()
 
     return set_upstreams
 

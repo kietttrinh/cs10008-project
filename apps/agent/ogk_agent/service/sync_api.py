@@ -21,6 +21,10 @@ from ogk_agent.store.tokens import AccessToken, RefreshUncertain, TokenStore, Un
 _TOKEN_RESPONSE_LIMIT = 16 * 1024
 _BATCH_REPLY_BYTES = 64 * 1024
 _RESPONSE_TIMEOUT = 30
+# A refresh token works once. If its answer is lost, the agent cannot know whether the old token was used up, stops,
+# and the PC must be paired again. So wait much longer here than for a request that can simply be sent again.
+_REFRESH_READ_TIMEOUT = 60
+_REFRESH_TIMEOUT = 75
 
 
 class InvalidResponse(Exception):
@@ -156,7 +160,7 @@ class SyncApi:
         content = json.dumps({"refresh_token": secret}).encode("utf-8")
         try:
             read = partial(_read_answer, limit=_TOKEN_RESPONSE_LIMIT, events=False)
-            result = await self._send("POST", "/token/refresh", content=content, read=read)
+            result = await self._send("POST", "/token/refresh", content=content, read=read, patient=True)
             if result.status == 401:
                 raise Unauthorized("sync_unauthorized")
             if result.status != 200:
@@ -180,17 +184,21 @@ class SyncApi:
         read: Callable[[httpx.Response], Awaitable[T]],
         content: bytes | None = None,
         headers: httpx.Headers | None = None,
+        patient: bool = False,
     ) -> T:
         fields = httpx.Headers(headers)
         fields["Accept-Encoding"] = "identity"
         if content is not None:
             fields["Content-Type"] = "application/json"
-        request = self._client.build_request(method, path, content=content, headers=fields)
+        waits = self._client.timeout
+        if patient:
+            waits = httpx.Timeout(connect=waits.connect, read=_REFRESH_READ_TIMEOUT, write=waits.write, pool=waits.pool)
+        request = self._client.build_request(method, path, content=content, headers=fields, timeout=waits)
         base = self._client.base_url
         if not str(request.url).startswith(str(base)) or not request.url.path.startswith("/api/v1/"):
             raise ValueError("sync_api_path")
 
-        async with asyncio.timeout(_RESPONSE_TIMEOUT):
+        async with asyncio.timeout(_REFRESH_TIMEOUT if patient else _RESPONSE_TIMEOUT):
             response = await self._client.send(request, stream=True, follow_redirects=False, auth=None)
             try:
                 return await read(response)

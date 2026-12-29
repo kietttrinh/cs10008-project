@@ -8,7 +8,7 @@ Two ways to run it: on your own machine for development (section A), and on an U
 | Try the server on your own machine | section A |
 | Put the server on the Internet | sections 0 to 8 |
 | Build `OGK-Setup.exe`, publish it, pair a child's PC | [`RELEASE_INSTALLER.md`](RELEASE_INSTALLER.md) |
-| Run everything on one Windows PC, without a VPS | [`WINDOWS_RUNBOOK.md`](WINDOWS_RUNBOOK.md) section 3 |
+| Run everything on one Windows PC, without a VPS | [`WINDOWS_RUNBOOK.md`](WINDOWS_RUNBOOK.md) appendix B |
 | Capture packets | [`WIRESHARK_LABS.md`](WIRESHARK_LABS.md), and section 12 here |
 
 > **What was tested.** Sections 1 to 8 were followed on 2026-12-28 on one Ubuntu 24.04 ARM VPS at Oracle Cloud with a free
@@ -29,7 +29,7 @@ Conventions:
 
 ## A. Run the server on your own machine (development)
 
-For macOS or Linux; on Windows use `WINDOWS_RUNBOOK.md` section 3. It needs Git and `uv`, but no domain, certificate or mail.
+For macOS or Linux; on Windows use `WINDOWS_RUNBOOK.md` appendix B. It needs Git and `uv`, but no domain, certificate or mail.
 
 **1. Install the libraries**, from the root of the repository:
 

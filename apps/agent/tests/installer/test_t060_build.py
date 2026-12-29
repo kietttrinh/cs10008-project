@@ -89,6 +89,32 @@ def test_t060_iscc_is_found_by_flag_then_environment_then_default() -> None:
     )
 
 
+def test_t116_iscc_is_found_in_a_per_user_install_after_program_files() -> None:
+    per_user = r"C:\Users\dev\AppData\Local\Programs\Inno Setup 6\ISCC.exe"
+    machine = r"C:\Program Files\Inno Setup 6\ISCC.exe"
+    environ = {
+        "ProgramFiles(x86)": r"C:\Program Files (x86)",
+        "ProgramFiles": r"C:\Program Files",
+        "LOCALAPPDATA": r"C:\Users\dev\AppData\Local",
+    }
+
+    assert str(build.find_iscc(None, environ, lambda path: str(path) == per_user)) == per_user
+    assert str(build.find_iscc(None, environ, lambda path: str(path) in {per_user, machine})) == machine
+
+
+def test_t116_build_checks_for_the_rtf_agreement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "build" / "installer"
+    out.mkdir(parents=True)
+    (out / "messages.iss").write_text("", encoding="utf-8")
+    monkeypatch.setattr(build, "_run", lambda *_args, **_kwargs: None)
+
+    with pytest.raises(build.BuildError, match=r"consent_vi\.rtf"):
+        build.render_texts(tmp_path)
+    for locale in ("vi", "en"):
+        (out / f"consent_{locale}.rtf").write_text("", encoding="utf-8")
+    build.render_texts(tmp_path)
+
+
 def test_t060_iscc_missing_names_the_minimum_version() -> None:
     with pytest.raises(build.BuildError, match=r"6\.4"):
         build.find_iscc(None, {}, lambda _path: False)

@@ -6,11 +6,12 @@ Owner: SV-Client · Tasks: T-031, T-060
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Sequence
 from ipaddress import IPv4Address, IPv6Address
 from typing import Any, Literal
 
-from ogk_agent.platform.ports import AdapterDns, SystemDnsConfigurator
+from ogk_agent.platform.ports import AdapterDns, ConnectedDns, SystemDnsConfigurator
 from ogk_agent.platform.windows.commandrun import (
     CommandRunner,
     PowerShell,
@@ -35,10 +36,25 @@ def _read_registry(path: str, name: str) -> object:
         return None
 
 
+def _list_registry(path: str) -> list[str]:
+    """Names of the sub-keys, or none when the key does not exist."""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+            return [winreg.EnumKey(key, position) for position in range(winreg.QueryInfoKey(key)[0])]
+    except FileNotFoundError:
+        return []
+
+
+def _interfaces_key(family: Family) -> str:
+    service = "Tcpip" if family == "ipv4" else "Tcpip6"
+    return rf"SYSTEM\CurrentControlSet\Services\{service}\Parameters\Interfaces"
+
+
 def _interface_key(guid: str, family: Family) -> str:
     """Use the adapter GUID because the display name can change."""
-    service = "Tcpip" if family == "ipv4" else "Tcpip6"
-    return rf"SYSTEM\CurrentControlSet\Services\{service}\Parameters\Interfaces\{{{guid.strip('{}')}}}"
+    return rf"{_interfaces_key(family)}\{{{guid.strip('{}')}}}"
 
 
 def _upstream_addresses(value: object) -> list[IPv4Address | IPv6Address]:
@@ -71,11 +87,14 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
         runner: CommandRunner | None = None,
         *,
         read_registry: Callable[[str, str], object] = _read_registry,
+        list_registry: Callable[[str], list[str]] = _list_registry,
     ) -> None:
         self._shell = PowerShell(runner)
         self._read_registry = read_registry
-        # Interface index to GUID from the latest adapters() call; replaced as a whole, never edited in place.
-        self._guids: dict[int, str] = {}
+        self._list_registry = list_registry
+        # Interface index to GUID from this thread's latest adapters() call. Per thread, because a restore and
+        # the background read may run at once, and each must match the GUIDs of its own adapter list (T-116).
+        self._latest = threading.local()
 
     def _all_adapters(self) -> list[dict[str, Any]]:
         """Every adapter row, connected, disconnected, or hidden (T-060)."""
@@ -92,12 +111,12 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
         return [row for row in self._all_adapters() if row["Status"] == "Up"]
 
     def adapter_guids(self) -> dict[int, str]:
-        """Interface index to adapter GUID (lower case, no braces) as of the latest `adapters()` call.
+        """Interface index to adapter GUID (lower case, no braces) as of this thread's latest `adapters()` call.
 
         The GUID is what survives a rename or a new interface index, so the DNS backup stores it. It is read
         from the same PowerShell answer as the adapter list: no extra command runs.
         """
-        return dict(self._guids)
+        return dict(getattr(self._latest, "guids", {}))
 
     def _family_settings(self, name: str) -> tuple[dict[int, tuple[str, ...]], dict[int, bool]]:
         """Index both lists by interface for a join that does not depend on their order."""
@@ -131,7 +150,7 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
         """Every adapter and family; `up` tells the connected ones apart, so callers change only those."""
         rows = self._all_adapters()
         if not rows:
-            self._guids = {}
+            self._latest.guids = {}
             return []
         settings = [(family, *self._family_settings(name)) for family, name in _FAMILIES]
         result: list[AdapterDns] = []
@@ -151,7 +170,7 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
                 # Keep DNS rows even when Get-NetIPInterface has no row (e.g. hidden/not-present adapters).
                 is_dhcp = dhcp.get(index, not servers[index]) and not static
                 result.append(AdapterDns(index, row["Name"], family, up, is_dhcp, servers[index]))
-        self._guids = guids
+        self._latest.guids = guids
         return result
 
     def set_servers(self, index: int, family: Family, servers: tuple[str, ...]) -> None:
@@ -179,6 +198,37 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
         self._shell.run("Set-DnsClientServerAddress", "-InterfaceIndex", str(index), "-ResetServerAddresses")
         if other is not None and other.servers:
             self.set_servers(index, other.family, other.servers)
+
+    def connected_dns(self, own_addresses: Sequence[str]) -> list[ConnectedDns]:
+        """Resolvers of the connected adapters, from the Registry only: milliseconds instead of PowerShell's seconds.
+
+        Windows keeps the last DHCP answer of an adapter that is no longer connected, for example yesterday's
+        Wi-Fi. So an adapter counts only if the address on record is one that this PC has right now. When two
+        adapters have the same address on record, nobody can tell which is the live one: say nothing at all.
+
+        Owner: SV-Client · Task: T-116
+        """
+        own = {address for text in own_addresses for address in _upstream_addresses(text)}
+        found: list[ConnectedDns] = []
+        claimed: set[IPv4Address | IPv6Address] = set()
+        for name in self._list_registry(_interfaces_key("ipv4")):
+            guid = name.strip().strip("{}").lower()
+            ipv4, ipv6 = _interface_key(guid, "ipv4"), _interface_key(guid, "ipv6")
+            # Windows keeps the values of the mode that is switched off, so read only those of the mode in use.
+            by_dhcp = self._read_registry(ipv4, "EnableDHCP") != 0
+            held = own.intersection(self._registry_addresses(ipv4, "DhcpIPAddress" if by_dhcp else "IPAddress"))
+            if not held:
+                continue
+            if held & claimed:
+                return []
+            claimed |= held
+            typed = [*self._registry_addresses(ipv4, "NameServer"), *self._registry_addresses(ipv6, "NameServer")]
+            given = self._registry_addresses(ipv4, "DhcpNameServer", "DhcpNameServerBackup") if by_dhcp else []
+            found.append(ConnectedDns(guid, tuple(map(str, typed)), tuple(map(str, given))))
+        return found
+
+    def _registry_addresses(self, path: str, *names: str) -> list[IPv4Address | IPv6Address]:
+        return [address for name in names for address in _upstream_addresses(self._read_registry(path, name))]
 
     def dhcp_upstreams(self) -> list[str]:
         addresses: list[IPv4Address | IPv6Address] = []

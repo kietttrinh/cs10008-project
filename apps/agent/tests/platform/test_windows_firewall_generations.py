@@ -439,6 +439,23 @@ def test_t083_a_failing_group_check_arms_no_cleanup() -> None:
     assert harness.store.ops == ["staged"] and harness.store.rules == old
 
 
+def test_f2_6_ctrl_c_while_staging_removes_the_staged_rules() -> None:
+    """Ctrl+C is not an `Exception`; without its own handling the half-built group stayed on the PC."""
+    harness = start_state("old-generation")
+    before = harness.store.enabled_ids()
+    real_stage = harness.store.stage
+
+    def interrupted(group: str, rules: Sequence[_Rule]) -> None:
+        real_stage(group, rules[:3])
+        raise KeyboardInterrupt
+
+    harness.store.stage = interrupted  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        harness.blocker.apply(ENDPOINTS)
+    assert harness.store.enabled_ids() == before
+    assert all(rule["enabled"] for rule in harness.store.owned_rules().values())  # nothing staged is left
+
+
 def test_t083_policies_are_not_written_when_the_rules_fail() -> None:
     harness = start_state("clean")
     harness.store.arm(OP_ENABLE, "before")
@@ -755,10 +772,13 @@ def a_rule(program: str | None = None) -> _Rule:
     return _Rule("OGK block DoT TCP 853", "TCP", "853", "('1.2.3.4','5.6.7.8')", program, 3, "00000000000a")
 
 
-def test_t083_staging_runs_one_new_rule_command_per_rule_with_identity_and_disabled() -> None:
+def test_t083_staging_runs_the_new_rule_commands_in_one_process_with_identity_and_disabled() -> None:
     runner = RecordingRunner()
     powershell_store(runner).stage(GROUP, [a_rule(), a_rule(r"C:\Windows\System32\curl.exe")])
-    assert runner.calls[0] == (
+    (call,) = runner.calls
+    cut = call.index(";")
+    first, second = call[:cut], call[cut + 1 :]
+    assert first == (
         "New-NetFirewallRule",
         "-Name",
         "'OGK-hard-00000000000a-03'",
@@ -783,7 +803,6 @@ def test_t083_staging_runs_one_new_rule_command_per_rule_with_identity_and_disab
         "-PolicyStore",
         "PersistentStore",
     )
-    first, second = runner.calls
     # A per-program rule differs only by the program, placed right after the remote addresses.
     assert second == (*first[:17], "-Program", r"'C:\Windows\System32\curl.exe'", *first[17:])
 
@@ -1285,7 +1304,7 @@ def test_t082_apply_timeout_raises_only_a_fixed_code() -> None:
         backup_store=MemoryBackup(),
         registry=MemoryRegistry(),
     )
-    with pytest.raises(RuntimeError, match=r"^doh_apply_failed$") as caught:
+    with pytest.raises(RuntimeError, match=r"^doh_apply_timeout$") as caught:
         blocker.apply(ENDPOINTS, dot_server="192.0.2.1")
     assert caught.value.__suppress_context__
 

@@ -29,6 +29,7 @@ from ogk_agent.platform.setup_ports import (
     SID_ADMINISTRATORS,
     SID_SYSTEM,
     TRUSTED_OWNER_SIDS,
+    AccountRow,
     ChildAccountStatus,
     PathSecurity,
     RegistryValue,
@@ -342,6 +343,32 @@ class WindowsSetupHost:
         if any(str(g).casefold() == admin_group_name for g in groups):
             return "admin"
         return "standard"
+
+    def list_accounts(self) -> list[AccountRow]:
+        """Read all pages of local accounts using the level that includes the RID.
+
+        Owner: SV-Client · Task: T-116
+        """
+        rows: list[AccountRow] = []
+        resume = 0
+        try:
+            net = self._mod("win32net")
+            constants = self._mod("win32netcon")
+            while True:
+                page, _, resume = net.NetUserEnum(None, 20, constants.FILTER_NORMAL_ACCOUNT, resume)
+                rows.extend(
+                    AccountRow(
+                        name=user["name"],
+                        full_name=user["full_name"] or "",
+                        rid=user["user_id"],
+                        disabled=bool(user["flags"] & constants.UF_ACCOUNTDISABLE),
+                    )
+                    for user in page
+                )
+                if resume == 0:
+                    return rows
+        except Exception:
+            raise SetupHostError("accounts_failed") from None
 
     def machine_guid(self) -> str:
         """Use the 64-bit registry view so both builds identify the same Windows installation."""
