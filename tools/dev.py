@@ -3,6 +3,7 @@
 
     python tools/dev.py doctor        # check the machine: git, uv, gh, python, git config
     python tools/dev.py setup         # uv sync + pre-commit install
+    python tools/dev.py setup --tray  # also PySide6, to run the tray tests here (CI always does)
     python tools/dev.py check         # EVERY check CI runs (the agent must run it before reporting "done")
     python tools/dev.py check --fast  # skip slow tests
     python tools/dev.py test [-k expr]
@@ -103,9 +104,10 @@ def cmd_doctor(_: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
-def cmd_setup(_: argparse.Namespace) -> int:
+def cmd_setup(a: argparse.Namespace) -> int:
     if UV and (ROOT / "pyproject.toml").exists():
-        run("uv sync", [UV, "sync", "--all-packages", "--dev"])
+        tray = ["--extra", "tray"] if a.tray or os.environ.get("CI") else []  # Qt is a large download
+        run("uv sync", [UV, "sync", "--all-packages", "--dev", *tray])
     else:
         results.append(("uv sync", "SKIP (missing pyproject.toml or uv)"))
     pc = shutil.which("pre-commit")
@@ -171,7 +173,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
-    sub.add_parser("setup").set_defaults(fn=cmd_setup)
+    s = sub.add_parser("setup")
+    s.add_argument("--tray", action="store_true")
+    s.set_defaults(fn=cmd_setup)
     c = sub.add_parser("check")
     c.add_argument("--fast", action="store_true")
     c.set_defaults(fn=cmd_check)
