@@ -1267,7 +1267,7 @@ input::placeholder {
 }
 .delete-dialog::backdrop { background: rgba(7, 14, 20, 0.65); }
 .delete-dialog h2 { margin-top: 0; }
-.delete-dialog p { margin: 0; line-height: 1.5; }
+.delete-dialog p { margin: 0 0 10px; line-height: 1.5; }
 .legal-body { overflow-y: auto; min-height: 0; padding-right: 12px; line-height: 1.55; }
 .legal-body h3 { margin: 14px 0 4px; font-size: 1rem; }
 .legal-body p { margin: 0; }

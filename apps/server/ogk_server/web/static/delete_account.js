@@ -107,6 +107,7 @@
       showError(root.dataset.errUnknown); // the answer was lost: the account may be closed
     } finally {
       setBusy(false);
+      if (!errBox.hidden) errBox.scrollIntoView({ block: "nearest" }); // the dialog scrolls on a phone
     }
   });
 
