@@ -84,7 +84,7 @@ git clone https://github.com/kietttrinh/cs10008-project.git ogk-build
 Set-Location $HOME\ogk-build
 git switch main; git pull
 git log --oneline -1                       # note the commit you release
-uv sync --all-packages --extra build --extra tray
+uv sync --locked --all-packages --extra build --extra tray
 uv run --no-sync python apps\agent\installer\build.py
 ```
 
@@ -95,14 +95,19 @@ texts and then runs Inno Setup. Check that all three programs exist:
 Get-Item dist\OGK-Setup.exe, dist\ogk-service\ogk-service.exe, dist\ogk-tray\ogk-tray.exe | Select-Object Name, Length
 ```
 
-**Never release a build without `ogk-tray.exe`.** The installer is still created then, but without the tray icon OGK
-applies no rule at all, by design (NT1).
+**Never release a build made with `--skip-tray`.** Without the tray icon OGK applies no rule at all, by design (NT1). If
+the tray does not build, the script stops with exit code 1 and leaves no installer.
+
+The script also writes `dist\OGK-Setup.exe.sha256`. The receiver compares it with
+`(Get-FileHash OGK-Setup.exe).Hash`.
 
 | Message | Fix |
 |---|---|
 | `git` or `uv` is not recognized | Open a new PowerShell window |
 | `Inno Setup 6.4 or newer was not found` | Install it again, or add `--iscc "<path to ISCC.exe>"` |
-| `NOTE: the tray was not built` | Run the `uv sync` line again, with `--extra tray`, then build again |
+| `freeze the tray failed` | Run the `uv sync` line again, with `--extra tray`, then build again |
+| `The frozen tray contains Qt WebEngine` | The environment still has the old `PySide6` package. Run the `uv sync` line again, then build again |
+| `Licence files are missing` | Restore the named files: `git restore LICENSE licenses` |
 | Defender removes a file | Read the entry in Protection History; do not switch Defender off |
 
 ---

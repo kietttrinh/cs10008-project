@@ -1412,3 +1412,39 @@ async def test_nt1_short_gate_closure_does_not_raise_the_flag(runtime: Runtime) 
         await runtime.tick(5)
     assert "tray_unavailable" not in module.snapshot()["flags"]
     assert all("tray_unavailable" not in flags for flags in flag_sets(runtime))
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["bus", "apply_lock_command"])
+async def test_nt4_lock_names_the_sender(runtime: Runtime, direct: bool) -> None:
+    """T-122: "Parent" wrote the policy, but another parent locked the PC; a restart keeps that name."""
+    module = await runtime.boot()
+    await runtime.activate()
+    runtime.gate.open()
+    event = CommandReceived("lock", "lock", {}, actor_display="Bố")
+    if direct:
+        assert await module.apply_lock_command(event) == 0
+    else:
+        await runtime.bus.publish(event)
+    assert parent_locks(runtime)[0] == LockRequested("parent_lock", "Bố")
+    saved = runtime.store.load().state
+    assert saved is not None and saved.parent_lock_by == "Bố"
+    await module.stop()
+    runtime.events.clear()
+
+    await runtime.boot()
+    await runtime.activate()
+    await runtime.bus.publish(SessionChanged("unlock", 1))
+    await runtime.use(3)
+    assert {lock.set_by for lock in parent_locks(runtime)} == {"Bố"}
+
+
+@pytest.mark.parametrize("name", [None, "", "   ", "Bố\u202e", "Bố\nMẹ", "OGK system", "x" * 65])
+async def test_nt4_bad_sender_name_uses_the_policy_author(runtime: Runtime, name: str | None) -> None:
+    """The lock always applies; only the name falls back, and the refused text is not logged."""
+    await runtime.boot()
+    await runtime.activate()
+    runtime.gate.open()
+    with capture_logs() as logs:
+        await runtime.bus.publish(CommandReceived("lock", "lock", {}, actor_display=name))
+    assert parent_locks(runtime)[0] == LockRequested("parent_lock", "Parent")
+    assert not (name and name.strip()) or name not in str(logs)

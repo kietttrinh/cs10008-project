@@ -14,17 +14,18 @@
 Prerequisites: Windows 10/11 x64, Python 3.12 through `uv`, **Inno Setup 6.4 or newer** (`ISCC.exe`; the default path is `C:\Program Files (x86)\Inno Setup 6\ISCC.exe`, otherwise pass `--iscc` or set the `ISCC` variable).
 
 ```powershell
-uv sync --all-packages --extra build --extra tray     # PyInstaller and PySide6, pinned by uv.lock
+uv sync --locked --all-packages --extra build --extra tray     # PyInstaller and PySide6, pinned by uv.lock
 uv run --no-sync python apps\agent\installer\build.py
 ```
 
-The build runs these steps and stops at the first one that fails:
+The build first deletes an older `dist\OGK-Setup.exe` and checks that `LICENSE` and every file of `licenses\` exist. Then it runs these steps and stops at the first one that fails:
 
 1. PyInstaller `onedir` of `ogk-service` → `dist\ogk-service\ogk-service.exe`. It adds the hidden import `win32timezone`, Babel and `tzdata` data (Windows has no time-zone or locale database), the package metadata, `data\doh_endpoints.csv` and `data\nt6_allowlist.json` under `_internal\data`, and the two locale catalogs under `_internal\ogk_core\locales`, where `service/resources.py` and `ogk_core.i18n` look for them.
 2. `PRIVACY.md` and `docs\en\PRIVACY.md` are copied beside the exe, so the consent text can point at files that exist.
-3. The tray (`apps/agent/tray`) is frozen as `dist\ogk-tray\ogk-tray.exe` with the `asInvoker` manifest. **If it does not build, the build says so and continues**; the installer then has no tray and the demo marks the tray rows open. `--skip-tray` forces that. The lock screen's help sites are installed separately as `{app}\data\nt6_allowlist.json`, because the frozen tray looks there.
+3. The tray (`apps/agent/tray`) is frozen as `dist\ogk-tray\ogk-tray.exe` with the `asInvoker` manifest. **If it does not build, the whole build fails** (exit code 1), because OGK enforces nothing without its tray icon (NT1). Only `--skip-tray` builds an installer without it, for tests. The build also fails if the tray contains Qt WebEngine: run the `uv sync` line above again. The lock screen's help sites are installed separately as `{app}\data\nt6_allowlist.json`, because the frozen tray looks there.
 4. The frozen `ogk-service.exe setup texts --out build\installer` writes `consent.txt` and `messages.iss` from the catalogs. This also proves that the frozen Babel and catalog data work.
-5. `ISCC.exe` compiles `ogk.iss` → `dist\OGK-Setup.exe`.
+5. `ISCC.exe` compiles `ogk.iss` → `dist\OGK-Setup.exe`. The licence texts go to `{app}\licenses`.
+6. The SHA-256 is written to `dist\OGK-Setup.exe.sha256`.
 
 `build.py` refuses to run on any other system (exit code 2) and says why.
 

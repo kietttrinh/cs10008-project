@@ -656,3 +656,11 @@ async def test_f4_2_add_minutes_unlocks(rig: Rig) -> None:
         assert unlocked == [UnlockGranted(_cmd_id(unlock))]
     finally:
         await meter.stop()
+
+
+@pytest.mark.parametrize("sender", ["Mẹ", None])
+async def test_nt4_the_signed_sender_name_reaches_the_lock_event(rig: Rig, sender: str | None) -> None:
+    """T-122: the name is in the signed body, so the lock screen can say who locked the PC."""
+    await rig.intake.handle(rig.command(**({} if sender is None else {"actor_display": sender})))
+    assert [event.actor_display for event in rig.published] == [sender]
+    assert sender is None or sender not in repr(rig.published)  # a name must not slip into a log line

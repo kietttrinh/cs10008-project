@@ -1,6 +1,8 @@
 name: Release (installer)
+# A `v*` tag builds the installer and publishes it. A manual run only builds it: download it from the run's page.
 on:
   push: { tags: ["v*"] }
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -9,10 +11,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --all-packages
-      - run: uv run pyinstaller --noconfirm --onedir --name ogk-service apps/agent/ogk_agent/service/__main__.py --hidden-import win32timezone
-      - run: uv run pyinstaller --noconfirm --onedir --windowed --name ogk-tray apps/agent/tray/__main__.py --add-data "packages/ogk_core/ogk_core/locales;ogk_core/locales" --collect-data babel
-      - run: choco install innosetup -y && iscc apps/agent/installer/ogk.iss
+      - run: choco install innosetup -y
+      # --locked: stop when uv.lock does not match pyproject.toml, so a release never resolves new versions.
+      - run: uv sync --locked --all-packages --extra build --extra tray
+      # --no-sync: a plain `uv run` would remove the two extras again.
+      - run: uv run --no-sync python apps/agent/installer/build.py
+      - name: Keep the installer of a manual run
+        if: github.event_name != 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: OGK-Setup
+          path: |
+            dist/OGK-Setup.exe
+            dist/OGK-Setup.exe.sha256
+          if-no-files-found: error
       - name: GitHub Release
+        if: github.event_name == 'push'
         env: { GH_TOKEN: "${{ github.token }}" }
-        run: gh release create "${{ github.ref_name }}" apps/agent/installer/Output/*.exe --generate-notes
+        run: gh release create "${{ github.ref_name }}" dist/OGK-Setup.exe dist/OGK-Setup.exe.sha256 --generate-notes

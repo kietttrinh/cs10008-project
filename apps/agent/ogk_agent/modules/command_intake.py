@@ -187,7 +187,11 @@ class CommandIntake:
     async def _execute(self, command: CommandBody) -> None:
         try:
             minutes = await self._registry.execute(
-                command.cmd_id, command.kind, command.args, child_id=command.child_id
+                command.cmd_id,
+                command.kind,
+                command.args,
+                child_id=command.child_id,
+                actor_display=command.actor_display,
             )
         except CommandNotApplied as refusal:
             log.warning("command_rejected", code=refusal.code)

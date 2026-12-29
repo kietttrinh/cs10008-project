@@ -310,6 +310,8 @@ class CommandReceived:
     params: dict[str, Any]
     child_id: str | None = field(default=None, compare=False)  # from the signed body (T-084)
     already_applied: bool = False  # Observers can hear about a direct command without applying it again.
+    # The sending parent's name from the signed body (NT4); not in `repr`, so it cannot slip into a log line.
+    actor_display: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

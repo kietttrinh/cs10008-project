@@ -5,11 +5,11 @@ Owner: SV-Client · Task: T-090
 
 from __future__ import annotations
 
-from typing import get_args, get_type_hints
+from typing import Literal, get_args, get_type_hints
 
 import pytest
 from ogk_agent.modules.command_body import CommandArgs
-from ogk_agent.modules.command_registry import BusCommand, CommandKind, CommandRegistry, bus_registry
+from ogk_agent.modules.command_registry import BusCommand, CommandKind, CommandRegistry, ScopedLockCommand, bus_registry
 from ogk_agent.service.bus_messages import CommandReceived
 from ogk_agent.service.event_bus import EventBus
 
@@ -89,3 +89,20 @@ async def test_f3_4_purge_calls_the_clearer_and_publishes_nothing() -> None:
 def test_f3_4_registry_cannot_be_built_without_an_outbox_clearer() -> None:
     with pytest.raises(TypeError):
         bus_registry(EventBus())  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("kind", ["lock", "unlock"])
+async def test_nt4_scoped_lock_command_keeps_the_sender_name(kind: Literal["lock", "unlock"]) -> None:
+    """T-122: the direct path of production (`apply`) and the bus copy both carry the name."""
+    bus = EventBus()
+    received = _collector(bus)
+    applied: list[CommandReceived] = []
+
+    async def apply(event: CommandReceived) -> int:
+        applied.append(event)
+        return 0
+
+    for command in (ScopedLockCommand(kind, bus, apply=apply), ScopedLockCommand(kind, bus)):
+        await CommandRegistry([command]).execute(CMD, kind, CommandArgs(), actor_display="Bố")
+    assert [event.actor_display for event in applied] == ["Bố"]
+    assert [event.actor_display for event in received] == ["Bố", "Bố"]
