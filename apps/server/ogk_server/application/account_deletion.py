@@ -120,8 +120,8 @@ class EraseAccount:
                 if not await self._step(parent_id):
                     break
                 await asyncio.sleep(PAUSE_SEC)  # heartbeats and uploads take the write lock in between
-        except Exception:  # not CancelledError
-            log.error("account_erasure_deferred", parent_id=str(parent_id))
+        except Exception as exc:  # not CancelledError
+            log.error("account_erasure_deferred", parent_id=str(parent_id), error_class=type(exc).__name__)
             return False
         return True
 

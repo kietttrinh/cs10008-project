@@ -32,6 +32,7 @@ from ogk_server.api.v1.agent import router as agent_router
 from ogk_server.api.v1.auth import login_router as auth_login_router
 from ogk_server.api.v1.auth import router as auth_router
 from ogk_server.api.v1.change_password import router as change_password_router
+from ogk_server.api.v1.export import router as export_router
 from ogk_server.api.v1.parent import router as parent_router
 from ogk_server.api.v1.password_reset import confirm_router as reset_confirm_router
 from ogk_server.api.v1.password_reset import request_router as reset_request_router
@@ -112,6 +113,7 @@ LOGIN_PER_MINUTE = 10  # 04 §5.2, /auth/login only
 PARENT_IP_PER_MINUTE = 300  # parent API before authentication (spec T-050 Q6)
 SESSION_PER_MINUTE = 60  # parent API per session after authentication
 CHANGE_PASSWORD_PER_HOUR = 10  # per account, whatever the session: each change can cost a mail (T-114)
+EXPORT_PER_HOUR = 5  # per account (T-125)
 DELETE_ACCOUNT_PER_HOUR = 5  # per account, whatever the session (T-125)
 SIGNUP_CONFIRM_PER_MINUTE = 10
 RESET_REQUEST_PER_MINUTE = 5  # spec T-085 §2.2
@@ -155,6 +157,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
 
     app.include_router(agent_router, prefix="/api/v1")
     app.include_router(parent_router, prefix="/api/v1")
+    app.include_router(export_router, prefix="/api/v1")
     app.include_router(ws_router, prefix="/api/v1")
     app.include_router(rules_router, prefix="/api/v1")
     app.include_router(auth_login_router, prefix="/api/v1")
@@ -311,6 +314,8 @@ def _wire_limiters(state: State, clock: Clock) -> None:
     state.login_limiter = TokenBucketLimiter(capacity=LOGIN_PER_MINUTE, period_sec=60, clock=clock)
     state.parent_ip_limiter = TokenBucketLimiter(capacity=PARENT_IP_PER_MINUTE, period_sec=60, clock=clock)
     state.session_limiter = TokenBucketLimiter(capacity=SESSION_PER_MINUTE, period_sec=60, clock=clock)
+    state.export_limiter = TokenBucketLimiter(capacity=EXPORT_PER_HOUR, period_sec=3600, clock=clock)
+    state.running_exports = set()  # accounts with a download running (api.limits.export_slot)
     state.delete_account_limiter = TokenBucketLimiter(capacity=DELETE_ACCOUNT_PER_HOUR, period_sec=3600, clock=clock)
     state.change_password_limiter = TokenBucketLimiter(capacity=CHANGE_PASSWORD_PER_HOUR, period_sec=3600, clock=clock)
 

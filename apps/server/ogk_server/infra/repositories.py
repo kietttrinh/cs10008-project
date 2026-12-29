@@ -944,7 +944,7 @@ class SqlCommandRepo:
         return _command_record(row)
 
 
-def _stored_request(row: ChildRequest) -> StoredRequest:
+def stored_request(row: ChildRequest) -> StoredRequest:
     return StoredRequest(
         eid=row.eid,
         child_id=row.child_id,
@@ -987,11 +987,11 @@ class SqlRequestRepo:
         except IntegrityError:
             stored = await self._s.get(ChildRequest, request.eid, populate_existing=True)
             if stored is not None:
-                return False, _stored_request(stored)
+                return False, stored_request(stored)
             if request.kind == "more_time" and await self.count_pending(request.child_id, "more_time"):
                 raise RequestPending from None
             raise  # any other bad row
-        return True, _stored_request(row)
+        return True, stored_request(row)
 
     async def count_pending(self, child_id: uuid.UUID, kind: str) -> int:
         stmt = select(func.count()).where(
@@ -1004,7 +1004,7 @@ class SqlRequestRepo:
             ChildRequest.child_id == child_id, ChildRequest.kind == "more_time", ChildRequest.status == "pending"
         )
         row = (await self._s.execute(stmt)).scalar_one_or_none()
-        return None if row is None else _stored_request(row)
+        return None if row is None else stored_request(row)
 
     async def get_owned(self, child_id: uuid.UUID, request_id: uuid.UUID, actor: Actor) -> StoredRequest:
         if actor.role != "parent":
@@ -1017,7 +1017,7 @@ class SqlRequestRepo:
         row = (await self._s.execute(stmt)).scalar_one_or_none()
         if row is None:
             raise NotFound  # another family's, another child's, or unknown: the same 404
-        return _stored_request(row)
+        return stored_request(row)
 
     async def decide(
         self, request_id: uuid.UUID, status: str, code: str, cmd_id: uuid.UUID | None, now: datetime
@@ -1043,7 +1043,7 @@ class SqlRequestRepo:
             .order_by(ChildRequest.created_at, ChildRequest.eid)
             .limit(limit)
         )
-        return [_stored_request(row) for row in (await self._s.execute(stmt)).scalars()]
+        return [stored_request(row) for row in (await self._s.execute(stmt)).scalars()]
 
     async def undelivered_approvals(self, actor: Actor, before: datetime, limit: int) -> list[StoredRequest]:
         _system_only(actor)
@@ -1065,7 +1065,7 @@ class SqlRequestRepo:
             .order_by(ChildRequest.decided_at, ChildRequest.eid)
             .limit(limit)
         )
-        return [_stored_request(row) for row in (await self._s.execute(stmt)).scalars()]
+        return [stored_request(row) for row in (await self._s.execute(stmt)).scalars()]
 
     async def mark_notice(self, request_id: uuid.UUID, cmd_id: uuid.UUID) -> bool:
         stmt = (

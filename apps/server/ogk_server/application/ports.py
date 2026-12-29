@@ -10,7 +10,7 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         await u.commit()  # leaving the block without commit rolls everything back
 
 Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-046, T-047, T-050, T-051, T-085,
-T-099
+T-099, T-125
 """
 
 from __future__ import annotations
@@ -1375,6 +1375,78 @@ class ReportRepo(Protocol):
     async def profile(self, child_id: uuid.UUID, actor: Actor) -> ChildProfile: ...
 
 
+@dataclass(frozen=True)
+class ExportProfile:
+    """The child's own columns, still encrypted (``CHILD_DISPLAY_NAME``, ``CHILD_BIRTH_YEAR``)."""
+
+    name_enc: str
+    birth_year_enc: str
+    age_preset: str
+
+
+@dataclass(frozen=True)
+class ExportDevice:
+    """An active PC the child is bound to. ``device_id`` only maps events to ``pc_number``: it is not exported."""
+
+    device_id: uuid.UUID
+    pc_number: int
+    bound_since: datetime
+    last_seen: datetime | None
+    agent_version: str | None
+    flags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ExportCommand:
+    kind: str
+    created_at: datetime
+    not_after: datetime
+    status: str
+    result: str | None
+    code: str | None
+
+
+@dataclass(frozen=True)
+class ExportEvent:
+    """One usage event; ``eid`` and ``device_id`` are for paging and the PC number, not exported."""
+
+    eid: uuid.UUID
+    ts: datetime
+    device_id: uuid.UUID
+    type: str
+    subject: str
+    duration_sec: int
+    policy_id: uuid.UUID
+
+
+class ExportRepo(Protocol):
+    """Reads for the parent's export of one child (T-125). ``NotFound`` unless ``actor`` is the child's parent.
+
+    ``*_page``: at most ``limit`` rows after the row ``after`` (``None``: from the start), in a fixed order.
+    Each call checks the owner again, so an export stops when the child is deleted meanwhile.
+    """
+
+    async def profile(self, child_id: uuid.UUID, actor: Actor) -> ExportProfile: ...
+
+    async def devices(self, child_id: uuid.UUID, actor: Actor) -> list[ExportDevice]: ...
+
+    async def policy_versions(self, child_id: uuid.UUID, actor: Actor) -> list[tuple[int, datetime]]:
+        """``(version, issued_at)`` of every stored policy, oldest first."""
+        ...
+
+    async def requests(self, child_id: uuid.UUID, actor: Actor) -> list[StoredRequest]: ...
+
+    async def commands(self, child_id: uuid.UUID, actor: Actor) -> list[ExportCommand]: ...
+
+    async def totals_page(
+        self, child_id: uuid.UUID, after: UsageTotal | None, limit: int, actor: Actor
+    ) -> list[UsageTotal]: ...
+
+    async def events_page(
+        self, child_id: uuid.UUID, after: ExportEvent | None, limit: int, actor: Actor
+    ) -> list[ExportEvent]: ...
+
+
 class CommandRepo(Protocol):
     """Urgent commands. Every read is bound to a device the caller already authenticated or owns."""
 
@@ -1599,6 +1671,7 @@ class UnitOfWork(Protocol):
     events: EventRepo
     rollups: RollupRepo
     reports: ReportRepo
+    exports: ExportRepo
     audit: AuditRepo
 
     async def __aenter__(self) -> Self: ...
